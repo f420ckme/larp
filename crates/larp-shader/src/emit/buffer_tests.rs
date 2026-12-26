@@ -2946,6 +2946,126 @@ pub(super) mod gpu {
         lower::TEST_HOST_WAVE32.set(was);
     }
 
+    /// A group of 8 x 8 pixels that fills its cache of reflection texels with the words
+    /// `by_hash::REFLECTION_CACHE` puts into a temporal resolve (71883e40620a567a) and reads, for
+    /// each pixel, its own texel's colour and the positions of those two away: each thread gets
+    /// back what was stored for that texel. With the title's words, made for reflections of half
+    /// the size, only the pixels whose texels lie in the first 8 columns and rows do.
+    #[test]
+    fn a_group_reads_back_its_reflection_texels_at_full_size() {
+        use super::super::by_hash::{TEST_LDS_BYTES, reflection_cache_words};
+
+        if larp_core::agility::tests_lack_shader_model_6_6() {
+            return;
+        }
+        let ds = |op: u32, offset: u32, dst: u32, data: u32, addr: u32| {
+            [0x36 << 26 | op << 18 | offset, dst << 24 | data << 8 | addr]
+        };
+        let (write, read) = (13, 54);
+        let add = |dst: u8, a: u16, b: u8| 0x25u32 << 25 | u32::from(dst) << 17 | u32::from(b) << 9 | u32::from(a);
+        let shl = |dst: u8, by: u16, b: u8| 0x1Au32 << 25 | u32::from(dst) << 17 | u32::from(b) << 9 | u32::from(128 + by);
+        let or = |dst: u8, a: u8, b: u8| 0x1Cu32 << 25 | u32::from(dst) << 17 | u32::from(b) << 9 | u32::from(vgpr(a));
+        let xor = |dst: u8, a: u8, b: u8| 0x1Du32 << 25 | u32::from(dst) << 17 | u32::from(b) << 9 | u32::from(vgpr(a));
+        // The title's words where ours go (by the offset they lie at).
+        let titles = [
+            (0x2a8, vec![0x3616_0E87, 0x2C18_0E83]),
+            (0x3a8, vec![0xD746_000B, 0x0431_070B]),
+            (0x478, vec![0xD834_0004, 0x0000_0C13, 0x7DA8_0EFF, 0xFFFF_FFC0]),
+            (0x668, vec![0xD746_0006, 0x042D_070C]),
+            (0x7e8, vec![0xD747_0027, 0x020E_180C]),
+            (0x868, vec![0xD8D8_0004, 0x2B00_002B]),
+        ];
+        let body = |ours: bool| {
+            let words = |from: usize| -> Vec<u32> {
+                let own = reflection_cache_words(8512, 0x425f_4f8e_ab8c_7578, from).to_vec();
+                let title = &titles.iter().find(|t| t.0 == from).unwrap().1;
+                assert_eq!(own.len(), title.len());
+                if ours { own } else { title.clone() }
+            };
+            // id = x | y << 8 from v[x], v[y]
+            let id = |dst: u8, x: u8, y: u8| [shl(14, 8, y), or(dst, x, 14)];
+            // thrice = 12 * entry
+            let thrice = |dst: u8, entry: u8| [shl(15, 3, entry), shl(16, 2, entry), add(dst, vgpr(15), 16)];
+            let mut b = vec![
+                0xBE8E_037E, // s_mov_b32 s14, exec_lo
+                0xBE8C_037E, // s_mov_b32 s12, exec_lo
+                vop1(0x001, 13, vgpr(0)),
+            ];
+            let head = b.len();
+            b.push(0xBEFE_030C); // s_mov_b32 exec_lo, s12
+            b.push(vop1(0x001, 7, vgpr(13)));
+            b.extend(words(0x2a8));
+            b.extend(id(20, 11, 12));
+            b.extend(words(0x3a8));
+            b.push(shl(19, 2, 11));
+            b.extend(thrice(18, 11));
+            b.push(add(12, 255, 20)); // the position: id + 0x10000
+            b.push(0x10000);
+            b.extend(ds(write, 260, 0, 20, 18));
+            b.push(add(13, 128 + 64, 7));
+            b.extend(words(0x478));
+            b.push(0x8A0C_7E0C); // s_andn2_b32 s12, s12, exec_lo
+            let back = head as i32 - b.len() as i32 - 1;
+            b.push(0xBF85_0000 | back as u32 & 0xFFFF); // s_cbranch_scc1 head
+            b.push(0xBEFE_030E); // s_mov_b32 exec_lo, s14
+            b.push(S_BARRIER);
+            // The pixel's texel: v12 = x + 2, v11 = y + 2 of the group's 8 x 8.
+            b.extend([0x3618_0087, add(12, 130, 12), 0x2C16_0083, add(11, 130, 11)]);
+            b.extend(id(20, 12, 11));
+            b.extend(words(0x668));
+            b.extend(thrice(18, 6));
+            b.extend(ds(read, 260, 21, 0, 18));
+            b.push(xor(22, 21, 20)); // v22: every bit that came back wrong
+            for dx in [0xC2u8, 0x82] {
+                b.push(s_mov_b32(12, dx)); // -2, 2
+                b.extend(words(0x7e8));
+                for dy in [0xC2u16, 130] {
+                    b.extend([add(23, dy, 11), add(43, vgpr(39), 23), shl(43, 2, 43)]);
+                    b.extend(words(0x868));
+                    b.push(add(24, u16::from(dx), 12));
+                    b.extend(id(20, 24, 23));
+                    b.extend([add(20, 255, 20), 0x10000, xor(21, 43, 20), or(22, 22, 21)]);
+                }
+            }
+            b.extend([0xBF8C_C07F, S_BARRIER]);
+            // To each thread's dword: 1 where all came back, else 0.
+            b.push(0x7D84_2C80); // v_cmp_eq_u32 vcc, 0, v22
+            b.push(0x0200_0000 | 5 << 17 | 25 << 9 | 128); // v_cndmask_b32 v5, 0, v25, vcc
+            let at = b.len() - 2;
+            b.insert(at, vop1(0x001, 25, 129));
+            b.push(shl(6, 2, 0));
+            let mut store = mubuf(0x1c, 5, 6, 8, false, 4);
+            store[0] |= 1 << 12;
+            b.extend(store);
+            b
+        };
+        let _lock = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let was = lower::TEST_HOST_WAVE32.replace(Some(true));
+        let build = |ours: bool| {
+            // the header asks for what the title's does
+            crate::scope::with_cell(&TEST_LDS_BYTES, ours.then_some(4608), || {
+                build_cs_full(&body(ours), false, test_cs_io([64, 1, 1]), false, false, None, 1536, (
+                    |_| {},
+                    |l: &lower::Lowered| assert_eq!(l.lds_dwords, if ours { 1152 } else { 384 }),
+                ))
+            })
+        };
+        let (ours, title) = (build(true), build(false));
+        let mut hosts = wave_hosts(32);
+        if let Ok(warp) = device(true) {
+            hosts.push(("the software device".to_owned(), warp));
+        }
+        for (adapter, host) in hosts {
+            let got = run_words(&host, &ours, [0; 4], 65).expect("ours");
+            assert_eq!(got[1..], [1; 64], "{adapter}");
+            let got = run_words(&host, &title, [0; 4], 65).expect("the title's");
+            let want: Vec<u32> = (0..64).map(|n| u32::from(n % 8 < 4 && n / 8 < 4)).collect();
+            assert_eq!(got[1..], want, "{adapter}, the title's words");
+            eprintln!("reflection texels read back on {adapter}");
+        }
+        lower::TEST_HOST_WAVE32.set(was);
+    }
+
     /// The heap handles (`(sampler, nonuniform)`) that translating `body` (a wave64 program
     /// with `wave64`) in a group of `threads` as `emit` does makes, and how many branches it
     /// took wave-wide. `host_wave32`: on a host whose widest wave is 32 lanes.

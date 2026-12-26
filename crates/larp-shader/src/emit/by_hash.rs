@@ -52,6 +52,42 @@ pub(crate) struct Code {
 /// The table.
 pub(crate) const CODE: &[Code] = include!("by_hash/code.rs");
 
+/// The reflections' temporal resolves, with a group's cache of reflection texels made to hold what
+/// a group reads of reflections of the screen's size: see the file.
+const REFLECTION_CACHE: &[Code] = include!("by_hash/reflection_cache.rs");
+
+/// The group memory that cache takes, in bytes: 256 entries of a position (4 bytes) from byte
+/// 3332 on, in the 512-byte steps of a program's header (which asks for 1,024 or 1,536).
+const REFLECTION_CACHE_BYTES: u32 = 4608;
+
+/// The bytes of group memory of a compute program: what its header asks for, or what the rules
+/// of [`REFLECTION_CACHE`] use instead. `code` is the program's GFX10 code as stored.
+pub(super) fn lds_bytes(code: &[u8], cs: &crate::native::ComputeIo) -> u32 {
+    #[cfg(test)]
+    if let Some(bytes) = TEST_LDS_BYTES.get() {
+        return bytes;
+    }
+    lds_bytes_for_key(code.len(), code_key(code)).unwrap_or_else(|| cs.lds_bytes())
+}
+
+/// [`lds_bytes`] of a program whose code has `len` bytes and [`code_key`] `fnv`, where it is not
+/// what the header says.
+fn lds_bytes_for_key(len: usize, fnv: u64) -> Option<u32> {
+    REFLECTION_CACHE.iter().any(|r| r.len == len && r.fnv == fnv).then_some(REFLECTION_CACHE_BYTES)
+}
+
+/// For tests: the words of [`REFLECTION_CACHE`] that go into a program's code at `from`.
+#[cfg(test)]
+pub(super) fn reflection_cache_words(len: usize, fnv: u64, from: usize) -> &'static [u32] {
+    REFLECTION_CACHE.iter().find(|r| (r.len, r.fnv, r.from) == (len, fnv, from)).expect("a rule there").words
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: what [`lds_bytes`] says of any program.
+    pub(super) static TEST_LDS_BYTES: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
 /// The two translated writers of the ray-traced local shadows' mask atlas, in the byte layout the
 /// seven replacements of that path use: rules only while those are used
 /// ([`use_linear_shadow_atlas`]).
@@ -97,8 +133,8 @@ const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
 
 const S_NOP: u32 = 0xBF80_0000;
 
-/// The rules of [`CODE`] for a program's GFX10 code as stored, on this host, in the table's
-/// order: a program may have several, each a stretch of its own.
+/// The rules of [`CODE`] and [`REFLECTION_CACHE`] for a program's GFX10 code as stored, on this
+/// host, in the table's order: a program may have several, each a stretch of its own.
 fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
     code_rules_for_key(code.len(), code_key(code))
 }
@@ -120,6 +156,7 @@ fn code_rules_with(
 ) -> impl Iterator<Item = &'static Code> {
     let wave32 = super::host_uses_wave32();
     CODE.iter()
+        .chain(REFLECTION_CACHE)
         .chain(if linear_atlas { SHADOW_ATLAS } else { &[] })
         .chain(if no_contact { LAMP_CONTACT } else { &[] })
         .chain(if no_haze { HEAT_HAZE } else { &[] })
@@ -166,11 +203,12 @@ pub fn code_key(bytes: &[u8]) -> u64 {
     })
 }
 
-/// Whether `code` matches any entry in [`CODE`], [`SHADOW_ATLAS`], [`LAMP_CONTACT`] or
-/// [`HEAT_HAZE`] (on either wave width, whether the switches are off or not).
+/// Whether `code` matches any entry in [`CODE`], [`REFLECTION_CACHE`], [`SHADOW_ATLAS`],
+/// [`LAMP_CONTACT`] or [`HEAT_HAZE`] (on either wave width, whether the switches are off or not).
 pub fn has_code_rule(code: Option<CodeKey>) -> bool {
     let Some((len, fnv)) = code else { return false };
     CODE.iter()
+        .chain(REFLECTION_CACHE)
         .chain(SHADOW_ATLAS)
         .chain(LAMP_CONTACT)
         .chain(HEAT_HAZE)
@@ -1105,6 +1143,12 @@ fn rules_digest_with_scoped(
         f.bool(*every_host);
         any = true;
     }
+    // [`lds_bytes`], where the header does not say it
+    if let Some(bytes) = code.and_then(|(len, fnv)| lds_bytes_for_key(len as usize, fnv)) {
+        push_tag!(45);
+        f.u32(bytes);
+        any = true;
+    }
     let (fed, has_site) = feed_static(h, r, &mut f, &mut log);
     any |= fed;
     // [`WHOLE_RECORDS`]
@@ -1926,7 +1970,7 @@ mod tests {
         let check = || {
             assert!(!has_code_rule(None));
             assert!(!has_code_rule(Some((0, 0))));
-            for rule in CODE.iter().chain(SHADOW_ATLAS) {
+            for rule in CODE.iter().chain(REFLECTION_CACHE).chain(SHADOW_ATLAS) {
                 let len = u32::try_from(rule.len).expect("CODE entry length fits u32");
                 assert!(
                     has_code_rule(Some((len, rule.fnv))),
@@ -1939,6 +1983,127 @@ mod tests {
         };
         check();
         crate::emit::lower::with_forced_wave32(check);
+    }
+
+    /// A group of 8 x 8 pixels finds in its cache what it reads of reflections of the screen's
+    /// size, 12 x 12 texels: the programs' own words, run for every thread and pass of the fill,
+    /// give each texel an entry of its own, every read makes its entries the same way, and
+    /// colours, positions and group memory do not run into each other.
+    #[test]
+    fn the_reflection_cache_holds_what_a_group_reads_at_full_size() {
+        // (code, where its colours begin, its reads of a position)
+        let programs = [
+            ((8512, 0x425f_4f8e_ab8c_7578), 260, 5),
+            ((9728, 0x4a91_3b36_d8c4_f41d), 260, 5),
+            ((8512, 0x7e3c_ed6b_269c_dc97), 260, 5),
+            ((7168, 0x1b47_fc62_14f0_1eab), 256, 5),
+            ((6272, 0x9182_a516_b505_e2ab), 256, 6),
+        ];
+        assert!(REFLECTION_CACHE.iter().all(|r| programs.iter().any(|p| p.0 == (r.len, r.fnv))));
+        let text = |r: &Code| -> Vec<Vec<String>> {
+            let code: Vec<u8> = r.words.iter().chain(&[0xBF81_0000]).flat_map(|w| w.to_le_bytes()).collect();
+            let mut lines = crate::gfx10::decode(&code).unwrap();
+            assert_eq!(lines.pop().unwrap().text(false), "s_endpgm");
+            let parts = |t: String| t.split([' ', ',']).filter(|s| !s.is_empty()).map(str::to_owned).collect();
+            lines.iter().map(|i| parts(i.text(false))).collect()
+        };
+        let number = |t: &str| match t.strip_prefix("lit(0x") {
+            Some(hex) => u32::from_str_radix(hex.trim_end_matches(')'), 16).unwrap(),
+            None => t.parse().unwrap(),
+        };
+        for ((len, fnv), colours, reads) in programs {
+            let rules: Vec<&Code> = code_rules_for_key(len, fnv).collect();
+            assert!(rules.iter().all(|r| r.every_host && r.to == r.from + 4 * r.words.len() && r.to <= len));
+            assert!(rules.windows(2).all(|w| w[0].to <= w[1].from), "in the order of the code");
+            let [of_index, to_entry, end, rest @ ..] = &rules[..] else { panic!("the fill") };
+            let (of_index, to_entry, end) = (text(of_index), text(to_entry), text(end));
+            // x = index & mask, y = index >> shift
+            let ([and, x_reg, mask, index], [shift_right, y_reg, right, same]) = (&of_index[0][..], &of_index[1][..]) else {
+                panic!("{of_index:?}")
+            };
+            assert_eq!((and.as_str(), shift_right.as_str(), index), ("v_and_b32", "v_lshrrev_b32", same));
+            let [shift_add, _, x, left, y] = &to_entry[0][..] else { panic!("{to_entry:?}") };
+            assert_eq!((shift_add.as_str(), x, y), ("v_lshl_add_u32", x_reg, y_reg));
+            let ([write, _, _, positions], [test, _, bound, tested]) = (&end[0][..], &end[1][..]) else { panic!("{end:?}") };
+            assert_eq!((write.as_str(), test.as_str(), tested), ("ds_write_b32", "v_cmpx_le_u32", index));
+
+            let mut cached = std::collections::HashMap::new();
+            for thread in 0..64u32 {
+                for index in (thread..).step_by(64) {
+                    let (x, y) = (index & number(mask), index >> number(right));
+                    assert_eq!(cached.insert((x, y), (x << number(left)) + y), None, "filled twice");
+                    if number(bound) <= index {
+                        break;
+                    }
+                }
+            }
+            for x in 0..12 {
+                for y in 0..12 {
+                    assert!(cached.contains_key(&(x, y)), "{fnv:x}: nothing fills ({x}, {y})");
+                }
+            }
+            let entries: std::collections::BTreeSet<u32> = cached.values().copied().collect();
+            assert_eq!(entries.len(), cached.len(), "{fnv:x}: two texels share an entry");
+            let most = *entries.last().unwrap();
+            let at = number(positions.strip_prefix("offset:").unwrap());
+            assert!(colours + 12 * most + 12 <= at, "{fnv:x}: a colour runs into the positions");
+            assert!(at + 4 * most + 4 <= lds_bytes_for_key(len, fnv).unwrap(), "{fnv:x}: past the group memory");
+
+            let mut position_reads = 0;
+            for line in rest.iter().flat_map(|r| text(r)) {
+                match &line.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+                    ["ds_read_b32", _, _, offset] => {
+                        assert_eq!(offset, positions, "{fnv:x}");
+                        position_reads += 1;
+                    }
+                    ["v_lshl_add_u32", _, x, by, y] => {
+                        assert_ne!(x, y);
+                        assert!(cached.iter().all(|(&(x, y), &e)| (x << number(by)) + y == e), "{fnv:x}: {line:?}");
+                    }
+                    ["v_add_lshl_u32", _, _, _, by] | ["v_lshlrev_b32", _, by, _] => {
+                        assert!((0..12).all(|x| x << number(by) == cached[&(x, 0)]), "{fnv:x}: {line:?}");
+                    }
+                    other => panic!("{fnv:x}: {other:?}"),
+                }
+            }
+            assert_eq!(position_reads, reads, "{fnv:x}");
+        }
+    }
+
+    /// The group memory those rules use reaches the translation and the program's digest, on any
+    /// host; every other program keeps what its header asks for and has no such entry.
+    #[test]
+    fn the_reflection_cache_is_given_its_group_memory() {
+        let header = crate::native::ComputeIo { rsrc2: 3 << 15, threads: [8, 8, 1] };
+        assert_eq!(lds_bytes(&[0; 8], &header), 1536);
+        let tags_of = |len: usize, fnv: u64| {
+            let mut tags = Vec::new();
+            rules_digest_with_scoped(
+                0,
+                Some((len as u32, fnv)),
+                ProgramFacts::of(None),
+                Rules::default(),
+                false,
+                scoped_rayquery_digest(),
+                scoped_sites_plan_digest(),
+                scoped_alike_digest(),
+                scoped_own_bits_digest(),
+                scoped_pairs_digest(),
+                scoped_intersect_digest(),
+                scoped_perm_digest(),
+                scoped_counted_digest(),
+                Some(&mut tags),
+            );
+            tags
+        };
+        for r in REFLECTION_CACHE {
+            assert_eq!(lds_bytes_for_key(r.len, r.fnv), Some(4608));
+            assert_eq!(tags_of(r.len, r.fnv).iter().filter(|&&t| t == 45).count(), 1);
+        }
+        for r in CODE {
+            assert_eq!(lds_bytes_for_key(r.len, r.fnv), None);
+            assert!(!tags_of(r.len, r.fnv).contains(&45));
+        }
     }
 
     /// The two translated writers of the shadow-mask atlas (issue #2806) store

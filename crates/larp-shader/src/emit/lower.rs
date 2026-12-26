@@ -98,6 +98,9 @@ pub(crate) struct Lowered {
     /// For tests: barrier modes emitted by `s_barrier` calls before clean-up.
     #[cfg(test)]
     pub(super) barrier_modes: Vec<u32>,
+    /// For tests: the dwords of group memory the shader declares.
+    #[cfg(test)]
+    pub(super) lds_dwords: u32,
     /// Bit n: immediate sampler n is used for comparisons.
     pub cmp_samplers: u64,
     pub root_cbvs: Vec<u8>,
@@ -9128,7 +9131,7 @@ impl<'a> Lower<'a> {
         let mut gone_slot: Option<u32> = None;
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
-            s.lds_dwords = cs.lds_bytes() / 4;
+            s.lds_dwords = super::by_hash::lds_bytes(&x.native.code, &cs) / 4;
             // by hash: the LDS the program's own arrays take, short of what the console allocates
             let own_barriers = super::by_hash::current_lowering().own_barriers;
             if let Some(own) = own_barriers {
@@ -10809,6 +10812,8 @@ impl<'a> Lower<'a> {
         let private_globals = self.s.m.private_global_uses();
         #[cfg(test)]
         let returns_without_counts = self.s.m.returns_without("setMeshOutputCounts");
+        #[cfg(test)]
+        let lds_dwords = self.s.lds_dwords;
         let dxil = {
             let _zone = larp_tracy::zone!("shader: write DXIL");
             if self.x.native.stage == HwStage::Ps {
@@ -10848,6 +10853,8 @@ impl<'a> Lower<'a> {
             slot_word_loads_emitted: self.slot_word_loads_emitted,
             #[cfg(test)]
             barrier_modes,
+            #[cfg(test)]
+            lds_dwords,
             #[cfg(test)]
             private_globals,
             #[cfg(test)]
@@ -15303,13 +15310,14 @@ impl<'a> Lower<'a> {
             }
         };
         let at = constant(addr?)?;
+        let lds_dwords = super::by_hash::lds_bytes(&self.x.native.code, &cs) / 4;
         let mut out = Vec::new();
         for (e, &(off, w)) in elements.iter().enumerate() {
             if w != 1 {
                 return None;
             }
             let bytes = at.checked_add(off)?;
-            if bytes % 4 != 0 || bytes / 4 >= cs.lds_bytes() / 4 {
+            if bytes % 4 != 0 || bytes / 4 >= lds_dwords {
                 return None;
             }
             out.push((bytes, constant(data.get(e)?)?));
