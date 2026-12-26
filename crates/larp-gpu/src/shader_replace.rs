@@ -690,11 +690,37 @@ fn settle_shadow_atlas<F>(files: &mut HashMap<(String, &'static str), F>, usable
 /// - with `uncapped` (`LARP_VIEW_HEAP=uncapped`) it has its build for that heap. Without it the
 ///   host takes the larger heap only when no file lacks its build.
 fn shadow_atlas_member_usable(hash: &str, file: &File, excluded: &[ReplacementHash], uncapped: bool) -> bool {
-    let guarded = !needs_committed_guard(hash)
-        || file.intel.as_ref().is_some_and(|intel| intel.wide.is_some() || file.wide.is_none());
-    guarded
-        && (!uncapped || file.wide.is_some())
-        && ReplacementHash::parse(hash).is_some_and(|key| !excluded.contains(&key))
+    if !ReplacementHash::parse(hash).is_some_and(|key| !excluded.contains(&key))
+        || (uncapped && file.wide.is_none())
+    {
+        return false;
+    }
+    // Even an optional intel/ build is selected by host_build when the guard
+    // is on. Check the same O3 selector as apply for both possible heaps:
+    // without an explicit uncapped request, a missing portable wide build
+    // already keeps the global heap portable.
+    [false, true].into_iter().all(|guard| {
+        shadow_atlas_variants_usable(hash, file, guard, uncapped, None)
+    })
+}
+
+/// The heap size is not fixed until after device creation. Check the real
+/// selection for a portable heap and, when possible, for a wide heap.
+/// Optional counted/fast variants that lack the wide build fall back to the
+/// next variant exactly as apply does. No runtime probing here.
+fn shadow_atlas_variants_usable(
+    hash: &str,
+    file: &File,
+    guard: bool,
+    uncapped: bool,
+    native_16bit_ops: Option<bool>,
+) -> bool {
+    let Some(base) = host_build(hash, file, guard) else { return false };
+    let allowed = |wide| {
+        o3_for_heap(wide, hash, "compute", base)
+            .is_some_and(|selected| device_refusal(selected.native_16bit, native_16bit_ops).is_none())
+    };
+    allowed(false) && (!(uncapped || file.wide.is_some()) || allowed(true))
 }
 
 /// Leaves all of [`SHADOW_ATLAS`] out ([`entry`]) on a host device that refuses one of them for its
@@ -702,18 +728,33 @@ fn shadow_atlas_member_usable(hash: &str, file: &File, excluded: &[ReplacementHa
 /// any program is translated.
 pub(crate) fn settle_shadow_atlas_for_device(native_16bit_ops: Option<bool>) {
     let Some(Ok(files)) = FOLDER.get() else { return };
-    let refused = SHADOW_ATLAS.iter().any(|hash| {
-        ReplacementHash::parse(hash)
-            .and_then(|key| files.get(&(key, "compute")))
-            .is_some_and(|file| device_refusal(file.native_16bit, native_16bit_ops).is_some())
-    });
-    if refused {
+    let guard = committed_guard();
+    let uncapped = larp_core::switch::word("LARP_VIEW_HEAP", &["uncapped"]).is_some();
+    if shadow_atlas_device_refused(files, guard, uncapped, native_16bit_ops) {
         tracing::warn!(
             "shader replacements: the host device cannot run all of the ray-traced local shadows' set, so none of it is \
              used"
         );
         larp_shader::emit::use_linear_shadow_atlas(false);
     }
+}
+
+fn shadow_atlas_device_refused(
+    files: &HashMap<(ReplacementHash, &'static str), File>,
+    guard: bool,
+    uncapped: bool,
+    native_16bit_ops: Option<bool>,
+) -> bool {
+    SHADOW_ATLAS.iter().any(|hash| {
+        ReplacementHash::parse(hash)
+            .and_then(|key| files.get(&(key, "compute")))
+            .is_some_and(|file| {
+                // Preserve the conservative portable refusal, and include
+                // the selected variant for either heap that may be chosen.
+                device_refusal(file.native_16bit, native_16bit_ops).is_some()
+                    || !shadow_atlas_variants_usable(hash, file, guard, uncapped, native_16bit_ops)
+            })
+    })
 }
 
 /// Whether `hash` of `stage` is one of [`SHADOW_ATLAS`] while the set is not used (`linear`: what the
@@ -2209,7 +2250,7 @@ fn a_shadow_atlas_member_is_usable_only_with_every_build_a_host_may_take() {
         // An Intel card, or AMD with `LARP_COMMITTED_GUARD=1`, has no build of a guarded one.
         assert_eq!(usable(true, None, false), !needs, "{hash}: no intel/ build");
         assert_eq!(host_build(hash, &file(true, None), true).is_some(), !needs, "{hash}: as host_build");
-        assert_eq!(usable(true, Some(false), false), !needs, "{hash}: no intel/ build for the larger heap");
+        assert!(!usable(true, Some(false), false), "{hash}: selected intel/ build lacks larger heap");
         // The larger heap is taken without a build for it only when asked for.
         assert!(usable(false, Some(false), false), "{hash}: portable builds only");
         assert!(!usable(false, Some(false), true), "{hash}: portable builds only, uncapped");
@@ -2217,6 +2258,80 @@ fn a_shadow_atlas_member_is_usable_only_with_every_build_a_host_may_take() {
         let named = |name: &str| read_excluded(name).0;
         assert!(!shadow_atlas_member_usable(hash, &file(true, Some(true)), &named(hash), false), "{hash}: excluded");
         assert!(shadow_atlas_member_usable(hash, &file(true, Some(true)), &named("0123456789abcdef"), false));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn shadow_atlas_native16_preflight_covers_the_selected_builds() {
+    let hash = SHADOW_ATLAS[0];
+    let variant = |native_16bit| {
+        let mut file = tests::plain_file(PathBuf::from("member.dxil"));
+        file.native_16bit = native_16bit;
+        Box::new(file)
+    };
+    let mut base = *variant(false);
+    base.wide = Some(variant(false));
+    base.intel = Some(variant(false));
+    base.intel.as_mut().unwrap().wide = Some(variant(false));
+
+    for guard in [false, true] {
+        assert!(shadow_atlas_variants_usable(hash, &base, guard, false, Some(false)));
+    }
+    // A selected wide variant may be the only one requiring native 16-bit.
+    base.wide.as_mut().unwrap().native_16bit = true;
+    assert!(!shadow_atlas_variants_usable(hash, &base, false, false, Some(false)));
+    assert!(shadow_atlas_variants_usable(hash, &base, false, false, Some(true)));
+    assert!(shadow_atlas_variants_usable(hash, &base, false, false, None));
+    assert!(shadow_atlas_variants_usable(hash, &base, true, false, Some(false)));
+    base.wide.as_mut().unwrap().native_16bit = false;
+    base.intel.as_mut().unwrap().native_16bit = true;
+    assert!(!shadow_atlas_variants_usable(hash, &base, true, false, Some(false)));
+    assert!(shadow_atlas_variants_usable(hash, &base, false, false, Some(false)));
+    base.intel.as_mut().unwrap().native_16bit = false;
+    base.intel.as_mut().unwrap().wide.as_mut().unwrap().native_16bit = true;
+    assert!(!shadow_atlas_variants_usable(hash, &base, true, false, Some(false)));
+    base.intel.as_mut().unwrap().wide.as_mut().unwrap().native_16bit = false;
+
+    // A fast or counted build with no wide child falls back on a wide heap;
+    // a counted wide child takes precedence over fast or the base.
+    base.fast = Some(variant(false));
+    base.counted = Some(variant(false));
+    assert!(shadow_atlas_variants_usable(hash, &base, false, true, Some(false)));
+    base.fast.as_mut().unwrap().wide = Some(variant(true));
+    assert!(!shadow_atlas_variants_usable(hash, &base, false, true, Some(false)));
+    base.counted.as_mut().unwrap().wide = Some(variant(false));
+    assert!(shadow_atlas_variants_usable(hash, &base, false, true, Some(false)));
+    base.counted.as_mut().unwrap().native_16bit = true;
+    assert!(!shadow_atlas_variants_usable(hash, &base, false, true, Some(false)));
+}
+
+#[cfg(test)]
+#[test]
+fn one_refused_shadow_atlas_variant_disables_the_whole_set() {
+    let member = || {
+        let plain = || Box::new(tests::plain_file(PathBuf::from("member.dxil")));
+        let mut file = *plain();
+        file.wide = Some(plain());
+        file.intel = Some(plain());
+        file.intel.as_mut().unwrap().wide = Some(plain());
+        file
+    };
+    let mut files: HashMap<_, _> = SHADOW_ATLAS.into_iter()
+        .map(|hash| ((ReplacementHash::parse(hash).unwrap(), "compute"), member())).collect();
+    let mut unrelated = member();
+    unrelated.native_16bit = true;
+    files.insert((ReplacementHash::parse("191ecaed66eea3b1").unwrap(), "compute"), unrelated);
+    for guard in [false, true] {
+        assert!(!shadow_atlas_device_refused(&files, guard, false, Some(false)));
+    }
+    for hash in SHADOW_ATLAS {
+        let key = (ReplacementHash::parse(hash).unwrap(), "compute");
+        files.get_mut(&key).unwrap().intel.as_mut().unwrap().wide.as_mut().unwrap().native_16bit = true;
+        assert!(shadow_atlas_device_refused(&files, true, false, Some(false)));
+        assert!(!shadow_atlas_device_refused(&files, false, false, Some(false)));
+        assert!(!shadow_atlas_device_refused(&files, true, false, Some(true)));
+        files.get_mut(&key).unwrap().intel.as_mut().unwrap().wide.as_mut().unwrap().native_16bit = false;
     }
 }
 
