@@ -228,6 +228,69 @@ fn give_back_cancelled(
     }
 }
 
+/// The places of `list` in the order of lists (`crate::descriptor::stage`; 0:
+/// none), with `written`, that of the calls written down for it.
+fn places(list: &List, written: u64) -> smallvec::SmallVec<[u64; 4]> {
+    let mut places = smallvec::smallvec![written, list.state.with(|state| state.order_place())];
+    places.extend(list.earlier.iter().map(|part| &part.host).chain(&list.host).map(crate::host::HostList::order_place));
+    places
+}
+
+/// The title closed the list, and all its calls are made on `this`, a list of
+/// ours: from now on its places may be given up (`crate::descriptor::stage`).
+/// Whether it has any.
+pub(super) fn all_made(this: This, written: u64) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    // SAFETY: one of our lists, closed: nothing records into it.
+    let places = places(unsafe { &*this.cast::<List>() }, written);
+    crate::descriptor::stage::closed(&places);
+    places.iter().any(|&serial| serial != 0)
+}
+
+/// Whether `this`, a list of ours whose submission begins, may run as it was
+/// recorded: none of its places was given up. From here on none is.
+#[must_use]
+pub(super) fn may_run(this: This, written: u64) -> bool {
+    // SAFETY: one of our lists, closed and submitted: nothing records into it.
+    this.is_null() || crate::descriptor::stage::sent(&places(unsafe { &*this.cast::<List>() }, written))
+}
+
+/// A submission of `lists` begins, recorded by the title's calls directly:
+/// those given up are left out of it.
+pub(crate) fn going(lists: &[This]) {
+    for &this in lists {
+        if !may_run(this, 0) {
+            leave_out(this);
+        }
+    }
+}
+
+/// `this` is submitted after it was given up, and its calls are not known any
+/// more. What it was recorded to do names memory that may be freed, so it is
+/// not run. The values it stores are stored and its waits for earlier work are
+/// made, as of a list submitted again, so nothing waits for it for ever.
+pub(super) fn leave_out(this: This) {
+    static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+        tracing::warn!(
+            "lists: one the title kept closed until freed memory no longer waited for it is submitted after all; what it \
+             draws is left out this once, the values it stores are stored"
+        );
+    }
+    crate::dlssfg::discard_recording(this);
+    // SAFETY: the submission owns this closed list.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    list.state.get_mut().clear_for_recycle();
+    let mut evicted = crate::host::RecycledBindBuffers::default();
+    for host in list.earlier.iter().map(|part| &part.host).chain(&list.host) {
+        host.keep_writes_only(&mut evicted);
+    }
+    list.taken.store(true, std::sync::atomic::Ordering::Relaxed);
+    drop(evicted);
+}
+
 /// The parts of a recording that was cut and never submitted go.
 fn drop_parts(parts: &mut Vec<Part>) {
     if !parts.is_empty() && keep_command_memory() {
@@ -2122,6 +2185,12 @@ extern "system" fn close(this: This) -> HRESULT {
         close_part(host, unsafe { &(*this.cast::<List>()).state });
     }
     S_OK
+}
+/// [`close`] by the title of a list that records its calls directly.
+extern "system" fn title_close(this: This) -> HRESULT {
+    let closed = close(this);
+    all_made(this, 0);
+    closed
 }
 extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {
     if allocator.is_null() {
@@ -5470,7 +5539,7 @@ const METHODS: [(usize, *const ()); 55] = [
     (2, list_release as *const ()),
     (7, object::parent_device as *const ()),      // 0x38
     (8, list_type as *const ()),                  // 0x40
-    (9, close as *const ()),                      // 0x48
+    (9, title_close as *const ()),                // 0x48
     (10, reset as *const ()),                     // 0x50
     (12, state::draw as *const ()),               // 0x60 instanced
     (13, state::draw_indexed as *const ()),       // 0x68 indexed

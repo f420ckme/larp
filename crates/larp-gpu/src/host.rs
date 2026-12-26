@@ -2895,6 +2895,13 @@ pub(crate) fn tick() {
     COARSE_MS.fetch_max(now_ms(), Ordering::Relaxed);
 }
 
+/// The coarse clock is `ms` further on.
+#[cfg(test)]
+pub(crate) fn coarse_passes(ms: u64) {
+    tick();
+    COARSE_MS.fetch_add(ms, Ordering::Relaxed);
+}
+
 /// Coarse milliseconds since the first `now_ms` call (falls back to
 /// `now_ms` before `tick` first moves `COARSE_MS`).
 pub(crate) fn coarse_ms() -> u64 {
@@ -3553,8 +3560,19 @@ pub(crate) fn retire_after_lists<T: 'static>(object: T, retire: fn(T)) {
 /// tracing's structures where [`crate::perf_flags::hold_freed`] says so,
 /// `retire` at once elsewhere.
 pub(crate) fn retire_held<T: 'static>(object: T, retire: fn(T)) {
+    retire_held_of(0, object, retire);
+}
+
+/// [`retire_held`] of an object with `bytes` of card memory, which the log
+/// tells while they wait (`crate::descriptor::stage::Waiting`).
+pub(crate) fn retire_held_of<T: 'static>(bytes: u64, object: T, retire: fn(T)) {
     if crate::perf_flags::hold_freed() {
-        retire_after_lists(object, retire);
+        let waiting = crate::descriptor::stage::Waiting::of(bytes);
+        let object = AfterLists(object, retire);
+        crate::descriptor::stage::after_live_lists(Box::new(move || {
+            drop(waiting);
+            object.go();
+        }));
     } else {
         retire(object);
     }
@@ -28618,7 +28636,8 @@ impl HostList {
             first
         };
         if first && shadow.pieces_buffer() && crate::perf_flags::hold_freed() {
-            self.names_pieces.lock().unwrap_or_else(|e| e.into_inner()).begin();
+            let mut own = self.names_pieces.lock().unwrap_or_else(|e| e.into_inner());
+            own.begin_as(crate::descriptor::stage::Whose::Pieces);
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -28640,6 +28659,21 @@ impl HostList {
         }
         // The later place goes with no lock held.
         drop(live);
+    }
+
+    /// The serial of the list's place in the order of lists (0: none).
+    pub(crate) fn order_place(&self) -> u64 {
+        self.names_pieces.lock().unwrap_or_else(|e| e.into_inner()).serial()
+    }
+
+    /// Nothing recorded in the closed list is to run, but the values it stores
+    /// once it has run are stored all the same: it is given back
+    /// ([`HostList::release_collecting`]) with those alone. They count from the
+    /// end of the submission it is in.
+    pub(crate) fn keep_writes_only(&self, evicted: &mut RecycledBindBuffers) {
+        let writes = std::mem::take(&mut self.deferred().writes);
+        self.release_collecting(evicted);
+        self.deferred().writes = writes;
     }
 
     /// The list has run (submissions are waited for), or nothing of its

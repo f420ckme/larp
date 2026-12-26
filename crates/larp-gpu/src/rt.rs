@@ -2294,7 +2294,7 @@ pub(crate) fn freed(at: u64) -> bool {
             // Dropping Sparse schedules tile unmaps for the next submission.
             crate::host::retire_held((block.resource, sparse), crate::host::retire);
         } else {
-            crate::host::retire_held(block.resource, crate::host::retire_reference);
+            crate::host::retire_held_of(block.width, block.resource, crate::host::retire_reference);
         }
         return false;
     }

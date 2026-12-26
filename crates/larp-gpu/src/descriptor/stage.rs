@@ -60,6 +60,21 @@
 //! the list ([`take`], [`find`]). A list that stays live holds back every view that
 //! ends after it was made live (the report gives the age of the oldest).
 //!
+//! **Lists given up.** The title may keep a list it recorded and neither submit,
+//! reset nor release it. Its places would hold back all that ends from then on,
+//! without limit. So the oldest place, once something waits for it, is taken out
+//! of the order when its list has been closed, with all its calls made, for
+//! [`LONG`] ([`FULL`] on a full card) and is not submitted ([`Order::look`]).
+//! That is looked at when something ends and at every present ([`frame`]): the
+//! list grows old whether or not anything more ends.
+//! Nothing reads through its plain references any more: only a list that records
+//! or is translated does. If the title submits it after all, the submission
+//! finds the place gone ([`sent`]) and does not run what was recorded, which may
+//! name freed memory: its calls are made again on a new list, or it is left out
+//! (`crate::list`). Both are decided under [`ORDER`], so a list is submitted or
+//! given up, never both. A list that is still open is not given up: the thread
+//! that records it may be reading. The log says once what holds that long.
+//!
 //! A view the title made of no resource (its own null views, shown where a
 //! pass binds nothing) is staged as the host's null view of its kind.
 //!
@@ -126,7 +141,7 @@
 //! [`ways`]); so does one whose bytes a list cannot name so, and one read
 //! by a stage whose program takes its entry as a slot alone, made at a bind.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed};
 use std::sync::atomic::{Ordering::Release, Ordering::SeqCst};
@@ -423,11 +438,183 @@ struct Order {
     /// What ended, with its stamp (`serial` when it ended), in the order of
     /// the stamps.
     ended: VecDeque<(u64, Ended)>,
+    /// What the live lists are, by serial.
+    places: BTreeMap<u64, Place>,
+    /// When the oldest list is looked at next ([`Order::check`]).
+    next_look: u64,
+    /// The last list said to hold what ended though it is not given up, and
+    /// the age at which it is said again.
+    said: (u64, u64),
 }
 
-static ORDER: Mutex<Order> = Mutex::new(Order { serial: 0, live: BTreeSet::new(), ended: VecDeque::new() });
+static ORDER: Mutex<Order> = Mutex::new(Order::new());
+
+/// Whether something may wait in [`ORDER`], for [`frame`], which asks without
+/// its lock. Set under the lock where something ends ([`Order::check`]), taken
+/// back there by [`frame`] once nothing waits.
+static WAITS: AtomicBool = AtomicBool::new(false);
+
+/// What a place in the order ([`Live`]) is of, for the log.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Whose {
+    /// The draws and dispatches of a list, from its first bind.
+    Draws,
+    /// A host list that names a buffer of pieces.
+    Pieces,
+    /// The calls of a title list of type `kind` that are written down only,
+    /// from the first that can name memory, `call`.
+    Calls { kind: u32, call: &'static str },
+}
+
+/// A moment, by the coarse clock and in frames presented.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct At {
+    ms: u64,
+    frame: u64,
+}
+
+impl At {
+    fn now() -> Self {
+        At { ms: crate::host::coarse_ms(), frame: crate::queue::presented() }
+    }
+
+    /// Both that long ago: a frame that stands (a pipeline compiled, a load)
+    /// makes no list old, nor do many short frames.
+    fn is_past(self, now: At, least: At) -> bool {
+        now.ms.saturating_sub(self.ms) >= least.ms && now.frame.saturating_sub(self.frame) >= least.frame
+    }
+}
+
+/// How long a list may stay closed and not submitted while freed memory
+/// waits for it.
+const LONG: At = At { ms: 10_000, frame: 300 };
+/// The same on a full card (`crate::cardmem::full`).
+const FULL: At = At { ms: 2_000, frame: 30 };
+/// The time between two looks at the oldest list, in milliseconds.
+const LOOK_MS: u64 = 100;
+
+/// A live list's place.
+struct Place {
+    whose: Whose,
+    since: At,
+    stands: Stands,
+}
+
+/// How far the list of a [`Place`] is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Stands {
+    /// Calls are made on it, or may be.
+    Open,
+    /// It was closed then, and all its calls are made ([`closed`]).
+    Closed(At),
+    /// It is submitted ([`sent`]).
+    Sent,
+}
+
+/// What [`Order::look`] found freed memory to wait for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Holder {
+    whose: Whose,
+    stands: Stands,
+    given_up: bool,
+    /// Its age.
+    age: At,
+    /// Lists made live since.
+    lists: u64,
+    /// Things that wait.
+    waiting: usize,
+}
 
 impl Order {
+    const fn new() -> Self {
+        Order {
+            serial: 0,
+            live: BTreeSet::new(),
+            ended: VecDeque::new(),
+            places: BTreeMap::new(),
+            next_look: 0,
+            said: (0, 0),
+        }
+    }
+
+    /// The oldest lists, where something waits for them: those that are closed
+    /// and not submitted for too long are given up (with `give_up`), and what
+    /// waited for them alone is ready. The one that stays is told of once it is
+    /// [`LONG`] old, then at twice the age.
+    fn look(&mut self, now: At, full: bool, give_up: bool) -> Vec<Holder> {
+        let mut found = Vec::new();
+        while !self.ended.is_empty()
+            && let Some(&serial) = self.live.first()
+            && let Some(place) = self.places.get(&serial)
+        {
+            let least = if full { FULL } else { LONG };
+            let given_up = give_up && matches!(place.stands, Stands::Closed(at) if at.is_past(now, least));
+            let age = At {
+                ms: now.ms.saturating_sub(place.since.ms),
+                frame: now.frame.saturating_sub(place.since.frame),
+            };
+            if !given_up {
+                let next = if self.said.0 == serial { self.said.1 } else { LONG.ms };
+                if age.ms < next || age.frame < LONG.frame {
+                    break;
+                }
+                self.said = (serial, age.ms * 2);
+            }
+            found.push(Holder {
+                whose: place.whose,
+                stands: place.stands,
+                given_up,
+                age,
+                lists: self.serial - serial,
+                waiting: self.ended.len(),
+            });
+            if !given_up {
+                break;
+            }
+            self.live.remove(&serial);
+            self.places.remove(&serial);
+        }
+        found
+    }
+
+    /// [`Order::look`] at this moment, at most every [`LOOK_MS`]. What it makes
+    /// ready stays for whoever takes [`Order::ready`] next.
+    fn check(&mut self) {
+        if !WAITS.load(Relaxed) {
+            WAITS.store(true, Relaxed);
+        }
+        let now = At::now();
+        if now.ms < self.next_look {
+            return;
+        }
+        self.next_look = now.ms + LOOK_MS;
+        for holder in self.look(now, crate::cardmem::full(), crate::perf_flags::give_up_lists()) {
+            holder.say();
+        }
+    }
+
+    /// The lists of `places` are closed and all their calls are made.
+    fn closed(&mut self, places: &[u64], now: At) {
+        for serial in places {
+            if let Some(place) = self.places.get_mut(serial) {
+                place.stands = Stands::Closed(now);
+            }
+        }
+    }
+
+    /// The list of `places` is submitted: whether none of them was given up.
+    /// From here on none is.
+    fn sent(&mut self, places: &[u64]) -> bool {
+        let mut whole = true;
+        for serial in places.iter().filter(|&&serial| serial != 0) {
+            match self.places.get_mut(serial) {
+                Some(place) => place.stands = Stands::Sent,
+                None => whole = false,
+            }
+        }
+        whole
+    }
+
     /// Stamps and records `ended` under `ORDER`, returning any entries whose
     /// stamp is already below every live list's serial.
     fn retire_batch(&mut self, ended: impl IntoIterator<Item = Ended>) -> Vec<Ended> {
@@ -447,6 +634,7 @@ impl Order {
         for ended in ended {
             self.ended.push_back((stamp, ended));
         }
+        self.check();
         self.ready()
     }
 
@@ -528,8 +716,131 @@ impl Order {
             return Some(then);
         }
         self.ended.push_back((self.serial, Ended::Freed(Freed(Some(then)))));
+        self.check();
         None
     }
+}
+
+impl Holder {
+    /// In words; `bytes`: what waits, where its size is known.
+    fn words(&self, bytes: u64) -> String {
+        let whose = match self.whose {
+            Whose::Draws => "the draws or dispatches of a list".to_owned(),
+            Whose::Pieces => "a host list that names streamed buffers".to_owned(),
+            Whose::Calls { kind, call } => {
+                let kind = match kind {
+                    0 => "graphics",
+                    2 => "compute",
+                    3 => "copy",
+                    _ => "other",
+                };
+                format!("a {kind} list written down, whose first call that can name memory is {call}")
+            }
+        };
+        let stands = match (self.stands, self.given_up) {
+            (_, true) => "closed and not submitted: given up, its memory goes",
+            (Stands::Open, _) => "still open",
+            (Stands::Closed(_), _) => "closed and not submitted",
+            (Stands::Sent, _) => "submitted and not finished",
+        };
+        format!(
+            "freed memory waits for {whose}, {stands}; it is {} s and {} frames old, {} lists were made live since, \
+             {} things wait, about {} MB as far as known",
+            self.age.ms / 1000,
+            self.age.frame,
+            self.lists,
+            self.waiting,
+            bytes >> 20,
+        )
+    }
+
+    /// Says so, the first [`HOLDERS_SAID`] times.
+    fn say(&self) {
+        static SAID: AtomicU32 = AtomicU32::new(0);
+        if SAID.fetch_add(1, Relaxed) < HOLDERS_SAID {
+            tracing::warn!("lists: {}", self.words(WAITING_BYTES.load(Relaxed)));
+        }
+    }
+}
+
+const HOLDERS_SAID: u32 = 16;
+
+/// The bytes of [`Waiting`] there are.
+static WAITING_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Freed bytes that wait with [`after_live_lists`], counted for the log while
+/// this lives.
+pub(crate) struct Waiting(u64);
+
+impl Waiting {
+    pub(crate) fn of(bytes: u64) -> Self {
+        WAITING_BYTES.fetch_add(bytes, Relaxed);
+        Waiting(bytes)
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        WAITING_BYTES.fetch_sub(self.0, Relaxed);
+    }
+}
+
+/// The list whose places these are ([`Live::serial`]; 0: none) is closed, and
+/// every call of it is made: from now on it may be given up. The caller reads
+/// nothing more through what [`take`] and [`find`] gave the list.
+pub(crate) fn closed(places: &[u64]) {
+    if places.iter().any(|&serial| serial != 0) {
+        ORDER.lock().unwrap_or_else(|e| e.into_inner()).closed(places, At::now());
+    }
+}
+
+/// A frame is presented: the oldest list is looked at if something waits, and
+/// what waited for it alone goes if it is given up. Nothing else may end any
+/// more to look at it ([`Order::check`]). One relaxed load where nothing waits.
+/// Called with no lock held.
+pub(crate) fn frame() {
+    if !WAITS.load(Relaxed) {
+        return;
+    }
+    // (The coarse clock moves with the submissions, and there may be none.)
+    crate::host::tick();
+    let ready = {
+        let mut order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+        order.check();
+        let ready = order.ready();
+        if order.ended.is_empty() {
+            WAITS.store(false, Relaxed);
+        }
+        ready
+    };
+    let_go(ready);
+}
+
+/// Whether [`frame`] would look.
+#[cfg(test)]
+pub(crate) fn frame_looks() -> bool {
+    WAITS.load(Relaxed)
+}
+
+/// The oldest list as [`LONG`] from now finds it, and what is ready then goes.
+#[cfg(test)]
+pub(crate) fn look_later() {
+    let ready = {
+        let mut order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+        let now = At::now();
+        let later = At { ms: now.ms + LONG.ms, frame: now.frame + LONG.frame };
+        order.look(later, false, crate::perf_flags::give_up_lists());
+        order.ready()
+    };
+    let_go(ready);
+}
+
+/// The list whose places these are is about to be submitted: whether it may
+/// run as it was recorded. If not, one of its places was given up, and what it
+/// names may be freed. From here on none of them is given up.
+#[must_use]
+pub(crate) fn sent(places: &[u64]) -> bool {
+    places.iter().all(|&serial| serial == 0) || ORDER.lock().unwrap_or_else(|e| e.into_inner()).sent(places)
 }
 
 /// Runs `then` once every list live now has ended (its submission has run,
@@ -608,12 +919,19 @@ impl Live {
     /// Its serial, given now if it is not live: the next of the count, its
     /// place among the live lists taken under the same lock.
     pub(crate) fn begin(&mut self) -> u64 {
+        self.begin_as(Whose::Draws)
+    }
+
+    /// [`Live::begin`] of a place that is not a draw state's.
+    pub(crate) fn begin_as(&mut self, whose: Whose) -> u64 {
         if self.0 == 0 {
+            let since = At::now();
             let mut order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
             order.serial += 1;
             self.0 = order.serial;
             let serial = self.0;
             order.live.insert(serial);
+            order.places.insert(serial, Place { whose, since, stands: Stands::Open });
         }
         self.0
     }
@@ -631,6 +949,7 @@ impl Live {
         let ready = {
             let mut order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
             order.live.remove(&self.0);
+            order.places.remove(&self.0);
             order.ready()
         };
         self.0 = 0;
@@ -3257,6 +3576,7 @@ mod tests {
                 serial: 1,
                 live: BTreeSet::new(),
                 ended: VecDeque::with_capacity(4),
+                ..Order::new()
             };
             let view = |key| Ended::Kept(fake_kept(key, None));
             let keys = |ready: Vec<Ended>| {
@@ -3295,7 +3615,7 @@ mod tests {
             let ran = ran.clone();
             Box::new(move || { ran.fetch_add(1, Relaxed); }) as Box<dyn FnOnce() + Send>
         };
-        let mut order = Order { serial: 0, live: BTreeSet::new(), ended: VecDeque::new() };
+        let mut order = Order { serial: 0, live: BTreeSet::new(), ended: VecDeque::new(), ..Order::new() };
         assert!(order.after_live(then()).is_some(), "nothing live: given back");
         assert!(order.ended.is_empty());
 
@@ -3313,6 +3633,96 @@ mod tests {
         assert!(order.ended.is_empty());
     }
 
+    /// A live list more in `order`: its serial.
+    fn lives(order: &mut Order, whose: Whose) -> u64 {
+        order.serial += 1;
+        let serial = order.serial;
+        order.live.insert(serial);
+        order.places.insert(serial, Place { whose, since: At { ms: 0, frame: 0 }, stands: Stands::Open });
+        serial
+    }
+
+    fn waits(order: &mut Order) {
+        assert!(order.after_live(Box::new(|| ())).is_none(), "a list is live");
+    }
+
+    const CALLS: Whose = Whose::Calls { kind: 2, call: "write32" };
+
+    #[test]
+    fn a_list_closed_and_not_submitted_for_long_is_given_up() {
+        let start = At { ms: 5_000, frame: 100 };
+        let after = |ms, frame| At { ms: start.ms + ms, frame: start.frame + frame };
+        let mut order = Order::new();
+        let old = lives(&mut order, CALLS);
+        order.closed(&[old], start);
+        assert_eq!(order.look(after(60_000, 6_000), true, true), [], "nothing waits for it");
+        waits(&mut order);
+        let young = lives(&mut order, Whose::Draws);
+        order.closed(&[young, 0], after(59_000, 5_900));
+        waits(&mut order);
+        // Time alone (a pipeline is compiled) or frames alone make none old.
+        for (ms, frame) in [(0, 0), (LONG.ms - 1, 6_000), (LONG.ms, LONG.frame - 1)] {
+            order.look(after(ms, frame), false, true);
+            assert!(order.live.contains(&old), "{ms} ms, {frame} frames");
+        }
+        // Not with the switch off, however old it is.
+        order.look(after(LONG.ms, LONG.frame), false, false);
+        assert!(order.live.contains(&old));
+
+        let found = order.look(after(LONG.ms, LONG.frame), false, true);
+        // The next one, not closed for that long, is told of and stays.
+        assert_eq!(found.iter().map(|holder| (holder.whose, holder.given_up)).collect::<Vec<_>>(), [
+            (CALLS, true),
+            (Whose::Draws, false)
+        ]);
+        assert!(found[0].given_up && found[0].whose == CALLS && found[0].waiting == 2 && found[0].lists == 1);
+        let words = found[0].words(700 << 20);
+        for part in ["a compute list written down", "is write32", "given up", "2 things", "about 700 MB", "15 s"] {
+            assert!(words.contains(part), "{part:?} in {words:?}");
+        }
+        assert_eq!(order.ready().len(), 1, "what ended before the next list was live");
+        assert_eq!(order.ended.len(), 1, "the rest waits for that one");
+        assert!(!order.sent(&[old]), "it may not run any more");
+        assert!(order.sent(&[young, 0]));
+    }
+
+    #[test]
+    fn a_full_card_gives_a_list_up_sooner() {
+        let mut order = Order::new();
+        let list = lives(&mut order, CALLS);
+        order.closed(&[list], At { ms: 0, frame: 0 });
+        waits(&mut order);
+        let soon = At { ms: FULL.ms, frame: FULL.frame };
+        assert!(soon.ms < LONG.ms && soon.frame < LONG.frame);
+        order.look(soon, false, true);
+        assert!(order.live.contains(&list));
+        order.look(soon, true, true);
+        assert!(!order.live.contains(&list));
+        assert_eq!(order.ready().len(), 1);
+    }
+
+    #[test]
+    fn a_list_open_or_submitted_is_told_of_and_never_given_up() {
+        for sent in [false, true] {
+            let mut order = Order::new();
+            let list = lives(&mut order, Whose::Pieces);
+            if sent {
+                order.closed(&[list], At { ms: 0, frame: 0 });
+                assert!(order.sent(&[list]));
+            }
+            waits(&mut order);
+            let mut told = |ms| order.look(At { ms, frame: 1 << 40 }, true, true).len();
+            // At ten seconds, then at twice the age.
+            assert_eq!([9_999, 10_000, 19_999, 20_000, 39_999, 90_000].map(&mut told), [0, 1, 0, 1, 0, 1]);
+            let found = order.look(At { ms: 1 << 40, frame: 1 << 40 }, true, true);
+            assert!(!found[0].given_up);
+            let words = found[0].words(0);
+            let stands = if sent { "submitted and not finished" } else { "still open" };
+            assert!(words.contains("names streamed buffers") && words.contains(stands), "{words:?}");
+            assert!(order.live.contains(&list) && order.ready().is_empty());
+        }
+    }
+
     /// cargo test --release -p larp-gpu --lib stage_ready_cost -- --ignored --nocapture
     #[test]
     #[ignore = "manual release benchmark"]
@@ -3324,6 +3734,7 @@ mod tests {
                     serial: 1,
                     live: BTreeSet::new(),
                     ended: VecDeque::new(),
+                    ..Order::new()
                 };
                 let mut batch = (0..n)
                     .map(|_| Ended::Set(SetInner::default()))
@@ -3378,7 +3789,7 @@ mod tests {
         assert!(retired.len() >= REAPED_FROM);
 
         // Single batched `Order::retire_batch` produces all 40 in one `ready` Vec >= REAPED_FROM.
-        let mut order = Order { serial: 5, live: BTreeSet::new(), ended: VecDeque::new() };
+        let mut order = Order { serial: 5, live: BTreeSet::new(), ended: VecDeque::new(), ..Order::new() };
         // While a live list exists, the batch waits together.
         order.live.insert(5);
         let ready_while_live = order.retire_batch(retired);
@@ -3671,7 +4082,7 @@ mod tests {
         for p in 0..ALLOC_PAGES {
             init_page(&old_table, p);
         }
-        let old_order = Mutex::new(Order { serial: 1, live: BTreeSet::new(), ended: VecDeque::new() });
+        let old_order = Mutex::new(Order { serial: 1, live: BTreeSet::new(), ended: VecDeque::new(), ..Order::new() });
         let mut old_samples = Vec::with_capacity(ROUNDS);
         let mut old_allocs = 0usize;
         let mut old_bytes = 0usize;
@@ -3730,7 +4141,7 @@ mod tests {
             init_page(&new_table, p);
         }
         let cursor = AtomicUsize::new(0);
-        let new_order = Mutex::new(Order { serial: 1, live: BTreeSet::new(), ended: VecDeque::new() });
+        let new_order = Mutex::new(Order { serial: 1, live: BTreeSet::new(), ended: VecDeque::new(), ..Order::new() });
         let mut new_samples = Vec::with_capacity(ROUNDS);
         let mut new_allocs = 0usize;
         let mut new_bytes = 0usize;

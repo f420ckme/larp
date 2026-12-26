@@ -6008,6 +6008,11 @@ impl State {
         self.recycled_clean = false;
     }
 
+    /// The serial of its place in the order of lists (0: none).
+    pub(crate) fn order_place(&self) -> u64 {
+        self.live.serial()
+    }
+
     /// The recording is never submitted: nothing waits for it any more.
     pub(crate) fn leave_order(&mut self) {
         self.live.end();

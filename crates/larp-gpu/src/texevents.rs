@@ -1388,7 +1388,8 @@ impl Drop for Retiring {
 }
 
 enum AfterUnlock {
-    Retire(TextureOwners),
+    /// With the bytes of the texture made.
+    Retire(TextureOwners, u64),
     Release(TextureOwners),
 }
 
@@ -1436,7 +1437,9 @@ impl Drop for TextureUnlock {
             // Take the batch first: a release may re-enter the registry.
             for action in AFTER_UNLOCK.take() {
                 match action {
-                    AfterUnlock::Retire(owners) => crate::host::retire_held(Retiring(owners), crate::host::retire),
+                    AfterUnlock::Retire(owners, bytes) => {
+                        crate::host::retire_held_of(bytes, Retiring(owners), crate::host::retire);
+                    }
                     AfterUnlock::Release(owners) => drop(owners),
                 }
             }
@@ -1450,7 +1453,9 @@ impl Drop for Hosted {
         if let Some(probe) = self.on_drop.take() {
             probe();
         }
+        let mut waits = 0;
         let made = self.made.take().flatten().map(|(texture, bytes)| {
+            waits = bytes;
             ALIVE[0].fetch_sub(1, Relaxed);
             ALIVE[1].fetch_sub(bytes, Relaxed);
             let by = &ALIVE_BY[size_class(bytes)];
@@ -1466,9 +1471,9 @@ impl Drop for Hosted {
             return;
         }
         if TEXTURE_LOCKS.get() == 0 {
-            crate::host::retire_held(Retiring(owners), crate::host::retire);
+            crate::host::retire_held_of(waits, Retiring(owners), crate::host::retire);
         } else {
-            AFTER_UNLOCK.with_borrow_mut(|queue| queue.push(AfterUnlock::Retire(owners)));
+            AFTER_UNLOCK.with_borrow_mut(|queue| queue.push(AfterUnlock::Retire(owners, waits)));
         }
     }
 }

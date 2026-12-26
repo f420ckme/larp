@@ -2797,7 +2797,8 @@ impl HostTexture {
 
     /// Keep the host copy through completion, charging only its last owner.
     pub(crate) fn retire(self: std::sync::Arc<Self>) {
-        crate::host::retire_held(self, |texture| crate::host::retire_release_payload(1, 0, texture));
+        let bytes = self.release_bytes().unwrap_or(0);
+        crate::host::retire_held_of(bytes, self, |texture| crate::host::retire_release_payload(1, 0, texture));
     }
 }
 

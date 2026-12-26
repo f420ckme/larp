@@ -1037,6 +1037,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             made = crate::list::thin_submitted(lists);
             &made[..]
         } else {
+            crate::list::going(lists);
             lists
         };
         larp_tracy::title_thread_name("title: submits");
@@ -1620,6 +1621,7 @@ extern "system" fn present(
     #[cfg(feature = "diagnostics")]
     crate::passrec::presented(frame);
     crate::ab::presented();
+    crate::descriptor::stage::frame();
     if let Some(hook) = ON_PRESENT.get() {
         hook();
     }
@@ -2170,6 +2172,39 @@ mod tests {
     /// A wait for `word` to be 1.
     fn value(word: &AtomicU64) -> Held {
         Held::Value(crate::list::ValueWait::for_test(word.as_ptr() as u64, 3, 1, None))
+    }
+
+    /// One thing is let go of while the list is young, and nothing after it:
+    /// only the presents are left to look at the list again.
+    #[test]
+    fn presents_alone_give_up_a_closed_list_that_freed_memory_waits_for() {
+        const NAME: &str = "presents_alone_give_up_a_closed_list_that_freed_memory_waits_for";
+        crate::host::alone_in_process::alone(module_path!(), NAME, &[("LARP_GIVE_UP_LISTS", "1")], || {
+            use crate::descriptor::stage;
+            let frames = |n: u32| {
+                for _ in 0..n {
+                    assert_eq!(present(std::ptr::null(), 0, std::ptr::null(), std::ptr::null()), S_OK);
+                }
+            };
+            let mut list = stage::Live::default();
+            let place = list.begin();
+            stage::closed(&[place]);
+            assert!(!stage::frame_looks(), "nothing waits");
+            let freed = std::sync::Arc::new(AtomicBool::new(false));
+            let told = freed.clone();
+            // (This looks at the list as well, which is new.)
+            stage::after_live_lists(Box::new(move || told.store(true, Ordering::Relaxed)));
+            assert!(stage::frame_looks());
+            // The frames without the time, and the time without a frame more.
+            frames(300);
+            assert!(!freed.load(Ordering::Relaxed), "the list is young");
+            crate::host::coarse_passes(10_000);
+            assert!(!freed.load(Ordering::Relaxed));
+            frames(1);
+            assert!(freed.load(Ordering::Relaxed), "the list is given up and what waited for it goes");
+            assert!(!stage::sent(&[place]), "it may not run as it was recorded");
+            assert!(!stage::frame_looks(), "nothing waits any more");
+        });
     }
 
     #[test]
