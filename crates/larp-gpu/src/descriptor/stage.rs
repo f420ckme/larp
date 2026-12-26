@@ -75,6 +75,30 @@
 //! given up, never both. A list that is still open is not given up: the thread
 //! that records it may be reading. The log says once what holds that long.
 //!
+//! The place of calls written down (`crate::list`'s `thin`) is given up while
+//! its list is open as well, [`LONG`] after the first call that can name memory,
+//! for as long as none of them is made ([`Stands::Written`]): the title may set
+//! such a list up and leave it open for good. Nobody reads through that place:
+//! the calls are words. Before the first of them is handed over to be made, or a
+//! call is made on the list of ours directly, the recording says so
+//! ([`Live::made`]), under [`ORDER`] as the giving up is, so one of the two comes
+//! first. Was the place given up, the recording takes a new one there, before any
+//! call is made: what the calls find is alive then and waits for that place, as
+//! with a list begun at that moment, and the submission runs it as it is. Is it
+//! there still, it stands as the place of any open list from then on, and is not
+//! given up until the list is closed: a thread of ours may be making its calls.
+//!
+//! A list that is left out leaves undone what it was recorded to do. Where others
+//! go by that from the recording on, whether the list has run or not, it must not
+//! be left out: a ray tracing structure it builds or copies stands in the map as
+//! built from the recording, and later dispatches trace it; a compacted size it
+//! stores is read from memory the list holds; an upscaler's feature made on it
+//! serves every later dispatch. Such a list is never given up
+//! ([`Stands::Kept`], `crate::host::HostList::rely`): it is told when it is
+//! closed, and no place of an open list calls are made on is given up before. It
+//! holds what ends after it for as long as the title keeps it, as every list did
+//! before lists were given up, and the log says so.
+//!
 //! A view the title made of no resource (its own null views, shown where a
 //! pass binds nothing) is staged as the host's null view of its kind.
 //!
@@ -500,13 +524,36 @@ struct Place {
     stands: Stands,
 }
 
+impl Place {
+    /// Since when it may be given up, if it may: a closed list since its close.
+    /// Calls written down, none of them made yet, since the first that can name
+    /// memory, while their list is open too: the title may leave such a list
+    /// open for good, and nothing reads through this place while the calls are
+    /// words. An open list calls are made on (the draws of a list recorded
+    /// directly, a host list, calls written down once the first is handed over)
+    /// is read through by the thread that makes them, and is never given up.
+    fn unsubmitted_since(&self) -> Option<At> {
+        match self.stands {
+            Stands::Closed(at) => Some(at),
+            Stands::Written => Some(self.since),
+            Stands::Open | Stands::Kept | Stands::Sent => None,
+        }
+    }
+}
+
 /// How far the list of a [`Place`] is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Stands {
+    /// Its calls are written down and none of them is made yet, on a list still
+    /// open ([`Live::begin_written`]) until the first is ([`Live::made`]).
+    Written,
     /// Calls are made on it, or may be.
     Open,
     /// It was closed then, and all its calls are made ([`closed`]).
     Closed(At),
+    /// It is closed, with all its calls made, and is never given up: others go by
+    /// what it was recorded to do, so it must run if it is submitted ([`closed`]).
+    Kept,
     /// It is submitted ([`sent`]).
     Sent,
 }
@@ -539,7 +586,9 @@ impl Order {
 
     /// The oldest lists, where something waits for them: those that are closed
     /// and not submitted for too long are given up (with `give_up`), and what
-    /// waited for them alone is ready. The one that stays is told of once it is
+    /// waited for them alone is ready; so are calls written down that long ago
+    /// none of which is made yet, whose list is not closed
+    /// ([`Place::unsubmitted_since`]). The one that stays is told of once it is
     /// [`LONG`] old, then at twice the age.
     fn look(&mut self, now: At, full: bool, give_up: bool) -> Vec<Holder> {
         let mut found = Vec::new();
@@ -548,7 +597,7 @@ impl Order {
             && let Some(place) = self.places.get(&serial)
         {
             let least = if full { FULL } else { LONG };
-            let given_up = give_up && matches!(place.stands, Stands::Closed(at) if at.is_past(now, least));
+            let given_up = give_up && place.unsubmitted_since().is_some_and(|at| at.is_past(now, least));
             let age = At {
                 ms: now.ms.saturating_sub(place.since.ms),
                 frame: now.frame.saturating_sub(place.since.frame),
@@ -593,11 +642,41 @@ impl Order {
         }
     }
 
-    /// The lists of `places` are closed and all their calls are made.
-    fn closed(&mut self, places: &[u64], now: At) {
+    /// A place more, of `whose`, as it `stands`: its serial, the next of the
+    /// count.
+    fn begin(&mut self, whose: Whose, since: At, stands: Stands) -> u64 {
+        self.serial += 1;
+        let serial = self.serial;
+        self.live.insert(serial);
+        self.places.insert(serial, Place { whose, since, stands });
+        serial
+    }
+
+    /// The first of the calls written down for the place `serial` is about to be
+    /// made: whether the place is there still. It stands as that of an open list
+    /// then, and is not given up before the list is closed. If not, it was given
+    /// up, and none of its calls was made ([`Live::made`]).
+    fn made(&mut self, serial: u64) -> bool {
+        match self.places.get_mut(&serial) {
+            Some(place) => {
+                // (One submitted stays so: its calls are made at its submission. So does
+                // one that is kept.)
+                if !matches!(place.stands, Stands::Sent | Stands::Kept) {
+                    place.stands = Stands::Open;
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The list of `places` is closed and all its calls are made. With `kept` it
+    /// is never given up ([`Stands::Kept`]), and one said to be kept stays so
+    /// whatever is said later.
+    fn closed(&mut self, places: &[u64], now: At, kept: bool) {
         for serial in places {
             if let Some(place) = self.places.get_mut(serial) {
-                place.stands = Stands::Closed(now);
+                place.stands = if kept || place.stands == Stands::Kept { Stands::Kept } else { Stands::Closed(now) };
             }
         }
     }
@@ -738,9 +817,16 @@ impl Holder {
             }
         };
         let stands = match (self.stands, self.given_up) {
+            (Stands::Written, true) => "still open with none of its calls made: given up, its memory goes",
             (_, true) => "closed and not submitted: given up, its memory goes",
+            (Stands::Written, _) => "still open with none of its calls made",
+            (Stands::Open, _) if matches!(self.whose, Whose::Calls { .. }) => "still open with calls made",
             (Stands::Open, _) => "still open",
             (Stands::Closed(_), _) => "closed and not submitted",
+            (Stands::Kept, _) => {
+                "closed and not submitted; it is not given up, as later lists use what it leaves behind (a ray \
+                 tracing structure, a compacted size or an upscaler's feature)"
+            }
             (Stands::Sent, _) => "submitted and not finished",
         };
         format!(
@@ -786,11 +872,13 @@ impl Drop for Waiting {
 }
 
 /// The list whose places these are ([`Live::serial`]; 0: none) is closed, and
-/// every call of it is made: from now on it may be given up. The caller reads
-/// nothing more through what [`take`] and [`find`] gave the list.
-pub(crate) fn closed(places: &[u64]) {
+/// every call of it is made: from now on it may be given up, unless it is
+/// `kept`: others go by what it was recorded to do (the module notes, "Lists
+/// given up"), so it is never given up, and runs if it is submitted. The caller
+/// reads nothing more through what [`take`] and [`find`] gave the list.
+pub(crate) fn closed(places: &[u64], kept: bool) {
     if places.iter().any(|&serial| serial != 0) {
-        ORDER.lock().unwrap_or_else(|e| e.into_inner()).closed(places, At::now());
+        ORDER.lock().unwrap_or_else(|e| e.into_inner()).closed(places, At::now(), kept);
     }
 }
 
@@ -924,16 +1012,47 @@ impl Live {
 
     /// [`Live::begin`] of a place that is not a draw state's.
     pub(crate) fn begin_as(&mut self, whose: Whose) -> u64 {
+        self.begin_with(whose, Stands::Open)
+    }
+
+    /// [`Live::begin_as`] for calls written down on a list still open, none of
+    /// which is made yet: until the first is ([`Live::made`]) the place may be
+    /// given up while the list is open ([`Stands::Written`]).
+    pub(crate) fn begin_written(&mut self, whose: Whose) -> u64 {
+        self.begin_with(whose, Stands::Written)
+    }
+
+    fn begin_with(&mut self, whose: Whose, stands: Stands) -> u64 {
         if self.0 == 0 {
             let since = At::now();
-            let mut order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
-            order.serial += 1;
-            self.0 = order.serial;
-            let serial = self.0;
-            order.live.insert(serial);
-            order.places.insert(serial, Place { whose, since, stands: Stands::Open });
+            self.0 = ORDER.lock().unwrap_or_else(|e| e.into_inner()).begin(whose, since, stands);
         }
         self.0
+    }
+
+    /// The first of the calls written down for this place
+    /// ([`Live::begin_written`]) is about to be made, on a list of ours: handed
+    /// over to be translated, or a call made on that list directly. Nothing if it
+    /// has no place. Whether it took a new place, as `whose`: the old one was
+    /// given up while its list stood open, and with none of the calls made
+    /// nothing was found through it, so the list is as one begun now. What is
+    /// freed from here on waits for the new place, and what the calls find when
+    /// they are made is alive. A place still there is that of an open list from
+    /// here on and is not given up while the list is open. Which of the two is
+    /// decided under [`ORDER`], as the giving up is ([`Order::look`]): the
+    /// caller makes no call before this returns.
+    pub(crate) fn made(&mut self, whose: Whose) -> bool {
+        if self.0 == 0 {
+            return false;
+        }
+        let since = At::now();
+        let mut order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+        if order.made(self.0) {
+            return false;
+        }
+        // (The old place left the order when it was given up: nothing ends here.)
+        self.0 = order.begin(whose, since, Stands::Open);
+        true
     }
 
     /// Its serial, 0 if it is not live.
@@ -3654,11 +3773,11 @@ mod tests {
         let after = |ms, frame| At { ms: start.ms + ms, frame: start.frame + frame };
         let mut order = Order::new();
         let old = lives(&mut order, CALLS);
-        order.closed(&[old], start);
+        order.closed(&[old], start, false);
         assert_eq!(order.look(after(60_000, 6_000), true, true), [], "nothing waits for it");
         waits(&mut order);
         let young = lives(&mut order, Whose::Draws);
-        order.closed(&[young, 0], after(59_000, 5_900));
+        order.closed(&[young, 0], after(59_000, 5_900), false);
         waits(&mut order);
         // Time alone (a pipeline is compiled) or frames alone make none old.
         for (ms, frame) in [(0, 0), (LONG.ms - 1, 6_000), (LONG.ms, LONG.frame - 1)] {
@@ -3686,11 +3805,57 @@ mod tests {
         assert!(order.sent(&[young, 0]));
     }
 
+    /// A list others go by from its recording on (it builds a ray tracing
+    /// structure, which later lists trace) is never given up, however long the
+    /// title keeps it and however full the card is: left out, it would leave
+    /// them with what was never built.
+    #[test]
+    fn a_closed_list_others_go_by_is_never_given_up() {
+        let start = At { ms: 5_000, frame: 100 };
+        let old = At { ms: 1 << 40, frame: 1 << 40 };
+        let mut order = Order::new();
+        let kept = lives(&mut order, Whose::Draws);
+        order.closed(&[kept, 0], start, true);
+        waits(&mut order);
+        // Behind it one that nobody goes by.
+        let plain = lives(&mut order, CALLS);
+        order.closed(&[plain], start, false);
+        waits(&mut order);
+        for full in [false, true] {
+            order.said = (0, 0);
+            let found = order.look(old, full, true);
+            assert_eq!(found.iter().map(|holder| (holder.whose, holder.given_up)).collect::<Vec<_>>(), [(
+                Whose::Draws,
+                false
+            )]);
+            let words = found[0].words(0);
+            assert!(words.contains("closed and not submitted; it is not given up"), "{words:?}");
+        }
+        assert!(order.live.contains(&kept) && order.ready().is_empty());
+        // Told to be closed once more without that, or that a call of it is made:
+        // it stays one that is kept.
+        order.closed(&[kept], old, false);
+        assert_eq!(order.places[&kept].stands, Stands::Kept);
+        assert!(order.made(kept));
+        assert_eq!(order.places[&kept].stands, Stands::Kept);
+        order.said = (0, 0);
+        assert!(order.look(At { ms: 1 << 41, frame: 1 << 41 }, true, true).iter().all(|holder| !holder.given_up));
+        assert!(order.live.contains(&kept));
+        // The title submits it at last: it runs as it was recorded.
+        assert!(order.sent(&[kept]));
+        assert_eq!(order.places[&kept].stands, Stands::Sent);
+        // The one behind it is given up as before, once it is the oldest.
+        order.live.remove(&kept);
+        order.places.remove(&kept);
+        assert!(order.look(At { ms: 1 << 41, frame: 1 << 41 }, false, true)[0].given_up);
+        assert!(!order.sent(&[plain]));
+    }
+
     #[test]
     fn a_full_card_gives_a_list_up_sooner() {
         let mut order = Order::new();
         let list = lives(&mut order, CALLS);
-        order.closed(&[list], At { ms: 0, frame: 0 });
+        order.closed(&[list], At { ms: 0, frame: 0 }, false);
         waits(&mut order);
         let soon = At { ms: FULL.ms, frame: FULL.frame };
         assert!(soon.ms < LONG.ms && soon.frame < LONG.frame);
@@ -3701,13 +3866,115 @@ mod tests {
         assert_eq!(order.ready().len(), 1);
     }
 
+    /// The title sets a list up, with a table or a root view in it, and leaves
+    /// it open for good: its calls are written down, none of them is made, and
+    /// nobody reads through their place.
+    #[test]
+    fn calls_written_down_and_not_made_are_given_up_while_their_list_is_open() {
+        // (Later than any look of the test's own process: [`Order::check`].)
+        let start = At { ms: 1 << 40, frame: 1 << 40 };
+        let after = |ms, frame| At { ms: start.ms + ms, frame: start.frame + frame };
+        let mut order = Order::new();
+        let written = order.begin(CALLS, start, Stands::Written);
+        waits(&mut order);
+        // Behind it one whose first call is handed over, and the draws of a list:
+        // both are read through.
+        let made = order.begin(CALLS, start, Stands::Written);
+        assert!(order.made(made));
+        waits(&mut order);
+        let drawn = order.begin(Whose::Draws, start, Stands::Open);
+        waits(&mut order);
+        // Time alone or frames alone make none old, and the switch off gives none up.
+        let young = [(LONG.ms - 1, 6_000, true), (LONG.ms, LONG.frame - 1, true), (1 << 40, 1 << 40, false)];
+        for (ms, frame, give_up) in young {
+            order.look(after(ms, frame), false, give_up);
+            assert!(order.live.contains(&written), "{ms} ms, {frame} frames, {give_up}");
+        }
+        order.said = (0, 0);
+        let found = order.look(after(LONG.ms, LONG.frame), false, true);
+        // The one behind it is told of and stays.
+        assert_eq!(found.iter().map(|holder| (holder.whose, holder.stands, holder.given_up)).collect::<Vec<_>>(), [
+            (CALLS, Stands::Written, true),
+            (CALLS, Stands::Open, false)
+        ]);
+        let words = found[0].words(0);
+        let gone = "a compute list written down, whose first call that can name memory is write32, still open with none \
+                    of its calls made: given up";
+        assert!(words.contains(gone), "{words:?}");
+        let words = found[1].words(0);
+        assert!(words.contains("still open with calls made; it is 10 s and 300 frames old"), "{words:?}");
+        assert!(!order.live.contains(&written) && order.live.contains(&made) && order.live.contains(&drawn));
+        assert_eq!(order.ready().len(), 1, "what ended before the next one was live");
+        assert_eq!(order.ended.len(), 2, "the rest waits for the two that are read through");
+        // However old and however full the card: neither of those is given up.
+        order.said = (0, 0);
+        let found = order.look(after(1 << 40, 1 << 40), true, true);
+        assert_eq!(found.iter().map(|holder| holder.given_up).collect::<Vec<_>>(), [false]);
+        assert!(order.live.contains(&made) && order.live.contains(&drawn) && order.ready().is_empty());
+        // The first of the calls given up is made after all: the recording hears that
+        // its place is gone. With that place it would not run as it was made.
+        assert!(!order.made(written));
+        order.closed(&[written], after(LONG.ms, LONG.frame), false);
+        assert!(!order.sent(&[written]));
+
+        // Sooner on a full card; and once it is submitted, never.
+        let mut order = Order::new();
+        let first = order.begin(CALLS, start, Stands::Written);
+        let second = order.begin(CALLS, start, Stands::Written);
+        assert!(order.sent(&[second]));
+        waits(&mut order);
+        order.look(after(FULL.ms, FULL.frame), false, true);
+        assert!(order.live.contains(&first));
+        order.look(after(FULL.ms, FULL.frame), true, true);
+        assert!(!order.live.contains(&first));
+        order.look(after(1 << 40, 1 << 40), true, true);
+        assert!(order.live.contains(&second) && order.ready().is_empty());
+        // (One submitted stays so when its calls are made.)
+        assert!(order.made(second));
+        assert_eq!(order.places[&second].stands, Stands::Sent);
+    }
+
+    /// Giving a place up and making the first of its calls are both decided under
+    /// the order's lock: whichever comes first, the other sees what it did.
+    #[test]
+    fn calls_written_down_are_given_up_or_made_never_both() {
+        // (Later than any look of the test's own process: [`Order::check`].)
+        let (begun, old) = (At { ms: 1 << 40, frame: 1 << 40 }, At { ms: 1 << 41, frame: 1 << 41 });
+        // The look first: the recording hears that its place is gone, and takes
+        // another before it makes a call.
+        let mut order = Order::new();
+        let place = order.begin(CALLS, begun, Stands::Written);
+        waits(&mut order);
+        assert!(order.look(old, false, true)[0].given_up);
+        assert!(!order.made(place) && !order.live.contains(&place) && !order.places.contains_key(&place));
+        assert_eq!(order.ready().len(), 1, "what waited for it went when it was given up");
+        let again = order.begin(CALLS, old, Stands::Open);
+        waits(&mut order);
+        assert!(order.look(At { ms: 1 << 42, frame: 1 << 42 }, true, true).iter().all(|holder| !holder.given_up));
+        assert!(order.live.contains(&again) && order.ready().is_empty(), "what is freed from here on waits for it");
+
+        // The recording first: no look gives the place up while its list is open.
+        // Closed with all its calls made, it is one that may be given up again.
+        let mut order = Order::new();
+        let place = order.begin(CALLS, begun, Stands::Written);
+        waits(&mut order);
+        assert!(order.made(place));
+        assert!(order.look(old, true, true).iter().all(|holder| !holder.given_up));
+        assert!(order.live.contains(&place) && order.ready().is_empty());
+        assert!(order.made(place), "said again, it stays");
+        assert_eq!(order.places[&place].stands, Stands::Open);
+        order.closed(&[place], begun, false);
+        assert!(order.look(old, false, true)[0].given_up);
+        assert!(!order.sent(&[place]));
+    }
+
     #[test]
     fn a_list_open_or_submitted_is_told_of_and_never_given_up() {
         for sent in [false, true] {
             let mut order = Order::new();
             let list = lives(&mut order, Whose::Pieces);
             if sent {
-                order.closed(&[list], At { ms: 0, frame: 0 });
+                order.closed(&[list], At { ms: 0, frame: 0 }, false);
                 assert!(order.sent(&[list]));
             }
             waits(&mut order);

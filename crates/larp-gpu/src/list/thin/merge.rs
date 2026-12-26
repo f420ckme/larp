@@ -320,7 +320,7 @@ pub(super) fn hold(f: &mut Front) -> bool {
     {
         // Nothing of it is made before its submission: it may be given up
         // until then ([`goes`]).
-        crate::descriptor::stage::closed(&[held(&recording.live).serial()]);
+        crate::descriptor::stage::closed(&[held(&recording.live).serial()], false);
     }
     result.is_ok()
 }
@@ -731,21 +731,28 @@ mod tests {
                 crate::descriptor::stage::after_live_lists(Box::new(move || told.store(true, Release)));
                 freed
             };
-            let mut list = recorded(std::ptr::null());
-            list.thin.take_place("a test's");
-            let freed = free();
-            crate::descriptor::stage::look_later();
-            assert!(!freed.load(Acquire), "open still");
-            assert!(hold(&mut list.thin));
-            crate::descriptor::stage::look_later();
-            assert!(freed.load(Acquire), "closed, and not submitted");
-            // Submitted after all.
-            assert_eq!(pack(&[ptr(&mut list)], |_| {}, |_| {}), 0);
-            let freed = free();
-            crate::descriptor::stage::look_later();
-            assert!(!freed.load(Acquire), "it holds again, and is not given up any more");
-            drop(list);
-            assert!(freed.load(Acquire));
+            // Given up once it is held back, or before: its calls are words
+            // until its submission, and nobody reads through their place.
+            for before in [false, true] {
+                let mut list = recorded(std::ptr::null());
+                list.thin.take_place("a test's");
+                let freed = free();
+                assert!(!freed.load(Acquire), "written down this moment");
+                if before {
+                    crate::descriptor::stage::look_later();
+                    assert!(freed.load(Acquire), "not told to be closed yet, and not submitted");
+                }
+                assert!(hold(&mut list.thin));
+                crate::descriptor::stage::look_later();
+                assert!(freed.load(Acquire), "closed, and not submitted");
+                // Submitted after all.
+                assert_eq!(pack(&[ptr(&mut list)], |_| {}, |_| {}), 0);
+                let freed = free();
+                crate::descriptor::stage::look_later();
+                assert!(!freed.load(Acquire), "it holds again, and is not given up any more");
+                drop(list);
+                assert!(freed.load(Acquire));
+            }
         });
     }
 

@@ -1226,10 +1226,53 @@ pub(crate) fn size_copied(l: &HostList, to: usize, from: usize, len: u64) -> boo
     let Some((post, at)) = SLOTS.lock().unwrap_or_else(|e| e.into_inner()).get(&(from as u64)).cloned() else {
         return false;
     };
+    // The size is read from the buffer when the list has run, and the buffer is
+    // the list's to hold: the list is not given up.
+    l.rely();
     l.defer_write(to as *mut u8, crate::queue::Written::Mapped(at), 8);
     l.hold(Box::new(post));
     C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
     true
+}
+
+#[cfg(test)]
+mod size_copied_tests {
+    use super::*;
+
+    /// The title's copy of a compacted size is stored from a buffer the list
+    /// holds, when the list has run. Left out, the list would let the buffer go
+    /// and the title would read no size: it says that others go by it, and is
+    /// not given up.
+    #[test]
+    fn a_list_that_stores_a_compacted_size_is_one_others_go_by() {
+        let (size, to) = (AtomicU64::new(0x1234), AtomicU64::new(0));
+        let post = Arc::new(PostBuild {
+            resource: crate::host::pix_test_support::mock_resource(),
+            data: size.as_ptr().cast(),
+        });
+        // (A slot no other test has: the address of a word of this one's.)
+        let slot = AtomicU64::new(0);
+        let from = slot.as_ptr() as usize;
+        SLOTS.lock().unwrap_or_else(|e| e.into_inner()).insert(from as u64, (post.clone(), size.as_ptr() as usize));
+        let (list, _log) = crate::host::pix_test_support::mock_host_list();
+        assert!(!size_copied(&list, to.as_ptr() as usize, from, 4), "not a size");
+        assert!(!size_copied(&list, to.as_ptr() as usize, from + 8, 8), "not a slot");
+        assert!(!list.relied_on() && list.deferred_writes().is_empty());
+        assert!(size_copied(&list, to.as_ptr() as usize, from, 8));
+        SLOTS.lock().unwrap_or_else(|e| e.into_inner()).remove(&(from as u64));
+        assert!(list.relied_on(), "it must run if it is submitted");
+        assert_eq!(Arc::strong_count(&post), 2, "held by the list");
+        let writes = list.deferred_writes();
+        assert!(matches!(writes[..], [(_, crate::queue::Written::Mapped(_), 8)]), "{writes:?}");
+        for (at, what, bytes) in writes {
+            what.write(at as *mut u8, bytes);
+        }
+        assert_eq!(to.load(Ordering::Relaxed), 0x1234);
+        // Until the list is reset.
+        list.release();
+        assert!(!list.relied_on());
+        assert_eq!(Arc::strong_count(&post), 1);
+    }
 }
 
 fn map() -> std::sync::RwLockWriteGuard<'static, Option<BTreeMap<u64, Structure>>> {

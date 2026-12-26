@@ -203,6 +203,9 @@ pub(super) struct Front {
     submitted: bool,
     /// The recording has had a call that can name memory ([`Self::take_place`]).
     placed: bool,
+    /// Calls were handed over to be made, or made past the stream, since the
+    /// recording took its place: the place was told ([`Recording::making`]).
+    made: bool,
     // Proof about the entire stream, including chunks a worker already consumed.
     state_only: bool,
     /// Blocks [`allocate_upload`] handed out while nothing was recorded (the
@@ -249,6 +252,7 @@ impl Front {
         }
         let recording = Arc::new(Recording::new(kind));
         self.placed = false;
+        self.made = false;
         self.classify_whole = native_compute(kind);
         self.prefix_sent = false;
         self.prefix_checked = false;
@@ -273,13 +277,16 @@ impl Front {
     /// only sets state or waits for earlier work. The title keeps such lists for
     /// as long as it likes and may never submit them, and a place of theirs
     /// would keep all that is freed meanwhile.
+    ///
+    /// Until the first call is handed over the calls are words, and the place may
+    /// be given up while the list is open ([`Recording::making`]).
     #[cold]
     fn take_place(&mut self, call: &'static str) {
         self.placed = true;
         if crate::perf_flags::hold_freed()
             && let Some(recording) = &self.recording
         {
-            held(&recording.live).begin_as(Whose::Calls { kind: recording.kind, call });
+            held(&recording.live).begin_written(Whose::Calls { kind: recording.kind, call });
         }
     }
 
@@ -400,6 +407,11 @@ impl Front {
         // Even an empty suffix forces DIRECT before an external call.
         if self.words.is_empty() && !self.prefix_sent {
             return;
+        }
+        // Before a word of it can be translated.
+        if self.placed && !self.made {
+            self.made = true;
+            recording.making();
         }
         self.buffer_direct = false;
         if wait {
@@ -629,8 +641,8 @@ pub(crate) struct Recording {
     moved: Condvar,
     abandoned: AtomicBool,
     /// The chunks translated, in order, until the list is submitted: a list
-    /// given up meanwhile (`crate::descriptor::stage`) and submitted after all is
-    /// translated again from them ([`Front::again`]).
+    /// closed and given up meanwhile (`crate::descriptor::stage`) and submitted
+    /// after all is translated again from them ([`Front::again`]).
     kept: Mutex<Vec<Vec<u64>>>,
     /// Calls were made on the list of ours past the stream, which the chunks do
     /// not have: they are not kept.
@@ -742,6 +754,34 @@ impl TranslationStall {
 }
 
 impl Recording {
+    /// Calls of the recording, which has its place in the order of lists, are
+    /// about to be made for the first time: words handed over
+    /// ([`Front::publish`]), or a call made on the list of ours directly
+    /// ([`Front::external`]). Before any of that the place is told, and is not
+    /// given up from here on while the list is open: a thread of ours reads
+    /// through what the calls find. A place given up while the list stood open
+    /// with nothing but words (`crate::descriptor::stage`) is taken anew first:
+    /// none of its calls was made, so what they find from here on is what is alive
+    /// now, it waits for the new place, and the list is submitted as one begun
+    /// now. Once per recording ([`Front::made`]), and not at all where no list is
+    /// given up (`LARP_GIVE_UP_LISTS=0`: the place stands as it was taken).
+    #[cold]
+    fn making(&self) {
+        if !crate::perf_flags::give_up_lists() {
+            return;
+        }
+        if held(&self.live).made(Whose::Calls { kind: self.kind, call: "one of a list left open" }) {
+            static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if SAID.fetch_add(1, Relaxed) < 8 {
+                tracing::info!(
+                    kind = self.kind,
+                    "lists: the title goes on with one it left open until freed memory no longer waited for it; none of \
+                     its calls was made before, and it holds freed memory again from here on"
+                );
+            }
+        }
+    }
+
     /// Waits while the words waiting to be translated, and `need` more, are
     /// over [`BACKLOG`]; a call bigger than that waits for none to wait.
     fn keep_up(&self, need: usize) {
@@ -938,7 +978,8 @@ impl Recording {
                 self.keep([chunk]);
             }
             // Before `done`: a submission that has seen that takes the places
-            // over ([`submitted`]). One without a place is never given up.
+            // over ([`submitted`]). One without a place is never given up, nor
+            // is one others go by (`crate::host::HostList::rely`).
             if closed && !super::all_made(back, held(&self.live).serial()) {
                 self.let_words_go();
             }
@@ -1220,6 +1261,14 @@ impl Front {
         // The call names memory as one written down does, and may be the only one.
         if !self.placed && !self.closed && self.recording.is_some() {
             self.take_place("one past the stream");
+        }
+        // It is made on the list of ours, whether or not words are handed over
+        // with it: the place stands, or is taken anew, before that.
+        if self.placed && !self.made && !self.closed
+            && let Some(recording) = &self.recording
+        {
+            self.made = true;
+            recording.making();
         }
         if let Some(recording) = &self.recording {
             recording.outside.store(true, Release);
@@ -4812,6 +4861,146 @@ mod order_tests {
         });
     }
 
+    /// A list the title set up, with a table in it, and left open until it was
+    /// given up: its calls are only written down. The title goes on with it and
+    /// submits it after all. Before the first word is handed over it takes a new
+    /// place, so it runs as it was made, as a list begun then does.
+    #[test]
+    fn a_list_left_open_and_given_up_takes_a_new_place_before_its_calls_are_made() {
+        const NAME: &str = "a_list_left_open_and_given_up_takes_a_new_place_before_its_calls_are_made";
+        crate::host::alone_in_process::alone(module_path!(), NAME, &[("LARP_HOLD_FREED", "1")], || {
+            let mut list = super::list_for_test(Object::new(&NEWER_THIN_FUNCTIONS), None);
+            let this: This = std::ptr::from_mut::<List>(&mut *list).cast();
+            let back = || Box::into_raw(super::list_for_test(Object::new(&NEWER_LIST_FUNCTIONS), None)) as usize;
+            let [first, second] = [back(), back()];
+            let value = AtomicU64::new(0);
+            for given_up in [true, false] {
+                // (The last one is taken first.)
+                *held(&BACKS[0]) = vec![second, first];
+                value.store(0, Relaxed);
+                list.thin.begin(0, std::ptr::null());
+                let recording = list.thin.recording.clone().unwrap();
+                held(&recording.inner).scheduled = true;
+                compute_table(this, 0, 0x1000);
+                let place = held(&recording.live).serial();
+                let freed = free();
+                assert!(!freed.load(Acquire), "the table may show it");
+                if given_up {
+                    crate::descriptor::stage::look_later();
+                }
+                assert_eq!(freed.load(Acquire), given_up, "open for long, and none of its calls made");
+                assert_eq!(recording.handed.load(Acquire), 0);
+                write64(this, value.as_ptr() as u64, 7, 0, 0);
+                assert_eq!(held(&recording.live).serial(), place, "words still");
+                // The close hands the words over.
+                list_close(this);
+                assert_eq!(recording.handed.load(Acquire), 1);
+                let now = held(&recording.live).serial();
+                assert_eq!(now != place, given_up, "a new place before a word is translated, where the old one is gone");
+                let freed = free();
+                crate::descriptor::stage::look_later();
+                assert!(!freed.load(Acquire), "its calls are made from here on: what they find waits for it");
+                recording.run();
+                assert!(recording.done() && recording.back() as usize == first);
+                assert_eq!(value.swap(0, Relaxed), 7);
+                assert_eq!(held(&recording.live).serial(), now);
+                drop(recording);
+                // It runs as it was made: nothing is made again, and nothing left out.
+                let out = submitted(&[this]);
+                assert_eq!(out[0] as usize, first);
+                assert_eq!(value.load(Relaxed), 0);
+                // The recording must not take the list of ours with it here.
+                held(&list.thin.recording.as_ref().unwrap().inner).back = 0;
+            }
+        });
+    }
+
+    /// The title goes on with a list it left open until it was given up, with a
+    /// ray tracing build, which is made on the list of ours directly: the list
+    /// takes a new place before the call is made, is not given up again while it
+    /// is open, and its submission runs as it was recorded.
+    #[test]
+    fn a_list_given_up_while_open_goes_on_with_a_call_past_the_stream_and_runs() {
+        const NAME: &str = "a_list_given_up_while_open_goes_on_with_a_call_past_the_stream_and_runs";
+        crate::host::alone_in_process::alone(module_path!(), NAME, &[("LARP_HOLD_FREED", "1")], || {
+            let (host, _log) = crate::host::pix_test_support::mock_host_list();
+            let back = Box::into_raw(super::list_for_test(Object::new(&NEWER_LIST_FUNCTIONS), Some(host)));
+            let mut list = super::list_for_test(Object::new(&NEWER_THIN_FUNCTIONS), None);
+            let this: This = std::ptr::from_mut::<List>(&mut *list).cast();
+            list.thin.begin(0, std::ptr::null());
+            let recording = list.thin.recording.clone().unwrap();
+            // (The mock cannot be reset.)
+            list.thin.words.clear();
+            (held(&recording.inner).back, held(&recording.inner).scheduled) = (back as usize, true);
+            // A call written down that can name memory, and nothing after it for long.
+            list.thin.take_place("a test's");
+            let place = held(&recording.live).serial();
+            assert_ne!(place, 0);
+            let freed = free();
+            crate::descriptor::stage::look_later();
+            assert!(freed.load(Acquire), "open for long with none of its calls made: given up");
+            assert_eq!(list.thin.external(true), back.cast_const().cast());
+            let now = held(&recording.live).serial();
+            assert!(now != 0 && now != place, "a new place, before the call is made");
+            let freed = free();
+            crate::descriptor::stage::look_later();
+            assert!(!freed.load(Acquire), "the call made on the list of ours may name it, and the list is open");
+            let value = AtomicU64::new(0);
+            write64(this, value.as_ptr() as u64, 7, 0, 0);
+            list_close(this);
+            recording.run();
+            assert!(recording.done() && held(&recording.kept).is_empty());
+            assert_eq!(held(&recording.live).serial(), now);
+            drop(recording);
+            let held_here = Arc::new(());
+            // SAFETY: the recording's, which stands still.
+            let back_list = unsafe { &*back };
+            let host = back_list.host.as_ref().unwrap();
+            host.hold(Box::new(held_here.clone()));
+            assert_eq!(submitted(&[this]), [back.cast_const().cast()]);
+            assert_eq!(Arc::strong_count(&held_here), 2, "it runs as it was recorded");
+            assert!(!back_list.taken.load(Relaxed), "nothing of it is left out");
+            let (_, writes) = host.deferred_copy_and_write_records();
+            assert_eq!(writes, [(value.as_ptr() as usize, 0, 7, 8)]);
+            assert_eq!(host.order_place(), now, "the list of ours stands where the recording does");
+            assert!(!freed.load(Acquire));
+            drop(host.take_live());
+            assert!(freed.load(Acquire));
+        });
+    }
+
+    /// Once words are handed over, a thread of ours may be making the calls: the
+    /// list is not given up while it is open, however long that is.
+    #[test]
+    fn a_list_left_open_with_calls_handed_over_is_not_given_up() {
+        const NAME: &str = "a_list_left_open_with_calls_handed_over_is_not_given_up";
+        crate::host::alone_in_process::alone(module_path!(), NAME, &[("LARP_HOLD_FREED", "1")], || {
+            let mut list = super::list_for_test(Object::new(&NEWER_THIN_FUNCTIONS), None);
+            let this: This = std::ptr::from_mut::<List>(&mut *list).cast();
+            list.thin.begin(0, std::ptr::null());
+            let recording = list.thin.recording.clone().unwrap();
+            // (No thread takes it: the words wait.)
+            held(&recording.inner).scheduled = true;
+            compute_table(this, 0, 0x1000);
+            let place = held(&recording.live).serial();
+            list.thin.hand_over_now();
+            assert_eq!(recording.handed.load(Acquire), 1);
+            assert_eq!(held(&recording.live).serial(), place);
+            let freed = free();
+            crate::descriptor::stage::look_later();
+            assert!(!freed.load(Acquire));
+            // More of it, written down and handed over: the same place.
+            compute_table(this, 0, 0x2000);
+            list.thin.hand_over_now();
+            assert_eq!((recording.handed.load(Acquire), held(&recording.live).serial()), (2, place));
+            crate::descriptor::stage::look_later();
+            assert!(!freed.load(Acquire));
+            drop(recording);
+            drop(list);
+            assert!(freed.load(Acquire), "let go of: its place ends with it");
+        });
+    }
+
     /// A replay can lose the submission race too: its written values remain,
     /// but the newly abandoned commands cannot run.
     #[test]
@@ -5003,6 +5192,78 @@ mod order_tests {
                     assert!(freed.load(Acquire));
                 }
             }
+        });
+    }
+
+    /// A list others go by from its recording on (a ray tracing build stands in
+    /// the map as built, and later lists trace it) is never given up, however
+    /// long the title keeps it closed: left out, it would leave them with memory
+    /// never written. Its submission runs it as it was recorded.
+    #[test]
+    fn a_list_others_go_by_is_never_given_up_and_runs() {
+        const NAME: &str = "a_list_others_go_by_is_never_given_up_and_runs";
+        crate::host::alone_in_process::alone(module_path!(), NAME, &[("LARP_HOLD_FREED", "1")], || {
+            // Recorded directly.
+            {
+                let (host, _log) = crate::host::pix_test_support::mock_host_list();
+                let mut list = super::list_for_test(Object::new(&NEWER_LIST_FUNCTIONS), Some(host));
+                let this: This = std::ptr::from_mut::<List>(&mut *list).cast();
+                let host = list.host.as_ref().unwrap();
+                let mut live = crate::descriptor::stage::Live::default();
+                live.begin();
+                host.live_since(live);
+                let (value, held_here) = (AtomicU64::new(0), Arc::new(()));
+                super::super::write64(this, value.as_ptr() as u64, 7, 0, 0);
+                host.hold(Box::new(held_here.clone()));
+                // As the build of a structure is recorded.
+                super::super::with_recording(this, 1, |_| false).unwrap();
+                // SAFETY: an entry of that type.
+                let close: extern "system" fn(This) -> HRESULT = unsafe { std::mem::transmute(NEWER_LIST_FUNCTIONS.0[9]) };
+                assert_eq!(close(this), S_OK);
+                let freed = free();
+                crate::descriptor::stage::look_later();
+                assert!(!freed.load(Acquire), "closed for long, and not given up");
+                super::going(&[this, std::ptr::null()]);
+                assert_eq!(Arc::strong_count(&held_here), 2, "it runs as it was recorded");
+                assert!(!list.taken.load(Relaxed), "nothing of it is left out");
+                drop(list.host.as_ref().unwrap().take_live());
+                assert!(freed.load(Acquire));
+            }
+            // With its calls written down: the build is made past the stream.
+            let (host, _log) = crate::host::pix_test_support::mock_host_list();
+            let back = Box::into_raw(super::list_for_test(Object::new(&NEWER_LIST_FUNCTIONS), Some(host)));
+            let mut list = super::list_for_test(Object::new(&NEWER_THIN_FUNCTIONS), None);
+            let this: This = std::ptr::from_mut::<List>(&mut *list).cast();
+            list.thin.begin(0, std::ptr::null());
+            let recording = list.thin.recording.clone().unwrap();
+            // (The mock cannot be reset.)
+            list.thin.words.clear();
+            (held(&recording.inner).back, held(&recording.inner).scheduled) = (back as usize, true);
+            super::super::with_recording(this, 1, |_| false).unwrap();
+            let value = AtomicU64::new(0);
+            write64(this, value.as_ptr() as u64, 7, 0, 0);
+            list_close(this);
+            recording.run();
+            assert!(recording.done() && held(&recording.kept).is_empty());
+            let place = held(&recording.live).serial();
+            assert_ne!(place, 0);
+            drop(recording);
+            let held_here = Arc::new(());
+            // SAFETY: the recording's, which stands still.
+            let back_list = unsafe { &*back };
+            let host = back_list.host.as_ref().unwrap();
+            host.hold(Box::new(held_here.clone()));
+            let freed = free();
+            crate::descriptor::stage::look_later();
+            assert!(!freed.load(Acquire), "closed for long, and not given up");
+            assert_eq!(submitted(&[this]), [back.cast_const().cast()]);
+            assert_eq!(Arc::strong_count(&held_here), 2, "it runs as it was recorded");
+            assert!(!back_list.taken.load(Relaxed), "nothing of it is left out");
+            let (_, writes) = host.deferred_copy_and_write_records();
+            assert_eq!(writes, [(value.as_ptr() as usize, 0, 7, 8)]);
+            assert_eq!(host.order_place(), place, "the list of ours stands where the recording does");
+            drop(host.take_live());
+            assert!(freed.load(Acquire));
         });
     }
 

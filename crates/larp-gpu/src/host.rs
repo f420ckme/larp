@@ -9126,6 +9126,11 @@ pub(crate) struct HostList {
     /// named ones are in [`Recording`].
     rt_read_unknown: std::sync::atomic::AtomicBool,
     rt_write_unknown: std::sync::atomic::AtomicBool,
+    /// Others go by what this recording does from the recording on, whether the
+    /// list has run or not ([`HostList::rely`]): its title list is never given
+    /// up (`crate::descriptor::stage`, "Lists given up"). Until the list is
+    /// cleared.
+    relied_on: std::sync::atomic::AtomicBool,
     /// What the title's list holds that this host list does not show, as
     /// [`Repeat`] bits; set when a submission takes it ([`HostList::mark`]).
     repeat: std::sync::atomic::AtomicU8,
@@ -20829,6 +20834,7 @@ impl Host {
                 budget: OnceLock::new(),
                 card_budget: OnceLock::new(),
                 bind_buffers: ListBindBuffers::new(std::sync::Arc::clone(&self.bind_spares)),
+                relied_on: std::sync::atomic::AtomicBool::new(false),
                 rt_read: std::sync::atomic::AtomicBool::new(false),
                 rt_write: std::sync::atomic::AtomicBool::new(false),
                 rt_read_unknown: std::sync::atomic::AtomicBool::new(false),
@@ -26474,6 +26480,7 @@ impl HostList {
         self.mesh_bound.store(false, Ordering::Relaxed);
         self.rt_read.store(false, Ordering::Relaxed);
         self.rt_write.store(false, Ordering::Relaxed);
+        self.relied_on.store(false, Ordering::Relaxed);
         self.rt_read_unknown.store(false, Ordering::Relaxed);
         self.rt_write_unknown.store(false, Ordering::Relaxed);
         self.repeat.store(0, Ordering::Relaxed);
@@ -27776,6 +27783,18 @@ impl HostList {
         (copies, writes)
     }
 
+    /// The values the list stores when it has run, as they stand.
+    #[cfg(test)]
+    pub(crate) fn deferred_writes(&self) -> Vec<(usize, crate::queue::Written, usize)> {
+        self.deferred().writes.clone()
+    }
+
+    /// Whether the list's next reset clears it ([`HostList::reset`]).
+    #[cfg(test)]
+    pub(crate) fn dirty(&self) -> bool {
+        self.dirty.load(Ordering::Relaxed)
+    }
+
     /// Whether this recording initialized the per-list indirect clamp budget.
     pub(crate) fn budget_charged(&self) -> bool {
         self.deferred().budget_zeroed
@@ -28701,14 +28720,61 @@ impl HostList {
         self.names_pieces.lock().unwrap_or_else(|e| e.into_inner()).serial()
     }
 
+    /// What is being recorded leaves something others go by from now on, whether
+    /// the list has run or not: a ray tracing structure it builds or copies
+    /// stands in the map as built and later dispatches trace it, a compacted
+    /// size it stores is read from a buffer the list holds, and an upscaler's
+    /// feature made on it serves every later dispatch. Such a list must run if
+    /// the title submits it, however late: its title list is not given up
+    /// (`crate::list`'s `all_made`). Said before anything of it is published.
+    pub(crate) fn rely(&self) {
+        self.relied_on.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether [`HostList::rely`] was said since the list was cleared.
+    pub(crate) fn relied_on(&self) -> bool {
+        self.relied_on.load(Ordering::Relaxed)
+    }
+
     /// Nothing recorded in the closed list is to run, but the values it stores
     /// once it has run are stored all the same: it is given back
     /// ([`HostList::release_collecting`]) with those alone. They count from the
     /// end of the submission it is in.
+    ///
+    /// The stores read and write only what outlives the giving back:
+    /// - the answers of the title's queries they name
+    ///   ([`crate::queue::Written::Own`], `Add`, `Answer`) stay held by the list
+    ///   until it is cleared again, as they were (`crate::query`): the title may
+    ///   have released their heap;
+    /// - the count of a host query ([`crate::queue::Written::Add`]) is not read:
+    ///   the list did not run, so nothing was counted, and its query heap serves
+    ///   another list from here on. The query gets the answer of one the host
+    ///   could not count ([`crate::query::OLD`]: seen by every test), not zero,
+    ///   which would hide what the title asked about;
+    /// - a qword of a mapped buffer the list held
+    ///   ([`crate::queue::Written::Mapped`]) is not stored: the buffer goes with
+    ///   the list. (Lists that store one are not given up, [`HostList::rely`].)
+    ///
+    /// The list is cleared at its next reset whatever was recorded on it since
+    /// (`dirty`), so the stores are made once.
     pub(crate) fn keep_writes_only(&self, evicted: &mut RecycledBindBuffers) {
-        let writes = std::mem::take(&mut self.deferred().writes);
+        use crate::queue::Written;
+        let mut writes = std::mem::take(&mut self.deferred().writes);
+        let answers = self.queries.held();
         self.release_collecting(evicted);
+        writes.retain_mut(|(_, what, _)| match *what {
+            Written::Add(_) => {
+                *what = Written::Own(crate::query::OLD);
+                true
+            }
+            Written::Mapped(_) => false,
+            Written::Value(_) | Written::GpuTimestamp | Written::SystemTimestamp | Written::Answer(_) | Written::Own(_) => true,
+        });
+        for answers in &answers {
+            self.queries.hold(answers);
+        }
         self.deferred().writes = writes;
+        self.dirty.store(true, Ordering::Relaxed);
     }
 
     /// The list has run (submissions are waited for), or nothing of its
@@ -43188,6 +43254,7 @@ pub(crate) mod pix_test_support {
             is_direct: true,
             #[cfg(debug_assertions)]
             closed: false.into(),
+            relied_on: std::sync::atomic::AtomicBool::new(false),
             recording: Mutex::default(),
             list,
             list7,

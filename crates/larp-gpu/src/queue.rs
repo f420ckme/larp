@@ -2239,7 +2239,7 @@ mod tests {
             };
             let mut list = stage::Live::default();
             let place = list.begin();
-            stage::closed(&[place]);
+            stage::closed(&[place], false);
             assert!(!stage::frame_looks(), "nothing waits");
             let freed = std::sync::Arc::new(AtomicBool::new(false));
             let told = freed.clone();
@@ -2255,6 +2255,22 @@ mod tests {
             assert!(freed.load(Ordering::Relaxed), "the list is given up and what waited for it goes");
             assert!(!stage::sent(&[place]), "it may not run as it was recorded");
             assert!(!stage::frame_looks(), "nothing waits any more");
+
+            // One that others go by from its recording on (it builds a ray tracing
+            // structure): no present gives it up, however long the title keeps it.
+            let mut kept = stage::Live::default();
+            let place = kept.begin();
+            stage::closed(&[place], true);
+            let freed = std::sync::Arc::new(AtomicBool::new(false));
+            let told = freed.clone();
+            stage::after_live_lists(Box::new(move || told.store(true, Ordering::Relaxed)));
+            frames(300);
+            crate::host::coarse_passes(10_000);
+            frames(2);
+            assert!(!freed.load(Ordering::Relaxed), "closed for long, and not given up");
+            assert!(stage::sent(&[place]), "it runs as it was recorded");
+            drop(kept);
+            assert!(freed.load(Ordering::Relaxed), "what waited for it goes when it has run");
         });
     }
 
