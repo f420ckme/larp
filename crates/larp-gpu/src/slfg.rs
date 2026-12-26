@@ -357,10 +357,24 @@ impl<T: Clone> HudlessState<T> {
         if self.ring.is_empty() { 0 } else { self.format as u32 }
     }
 
+    /// Takes slot `idx` for the present about to be made. One taken before in
+    /// it (a frame drawn from the title's own picture, for which
+    /// [`draw_stand_in`] then stands in) was drawn into as well, so it waits for
+    /// the same signal as this one ([`HudlessState::finish_signal`]).
     fn claim_slot(&mut self, idx: usize) -> T {
         self.next = (idx + 1) % self.ring.len();
+        self.hold_pending_slot();
         self.pending_slot = Some(idx);
         self.ring[idx].texture.clone()
+    }
+
+    /// The slot drawn into and not signalled yet, if any, is busy until the next
+    /// signal that succeeds.
+    fn hold_pending_slot(&mut self) {
+        if let Some(slot) = self.pending_slot.take().and_then(|i| self.ring.get_mut(i)) {
+            slot.busy_until = QUARANTINED;
+            slot.present_busy_until = QUARANTINED;
+        }
     }
 
     /// Moves all ring slots into `retired` when no draw/signal is in flight so
@@ -626,13 +640,13 @@ fn acquire_ring_texture(
                 if held.device_removed {
                     (None, created)
                 } else if held.size != size || held.format != format.0 || held.ring.is_empty() {
+                    held.hold_pending_slot();
                     let old: Vec<_> = held
                         .ring
                         .drain(..)
                         .map(|s| (s.texture, s.busy_until, s.present_busy_until))
                         .collect();
                     held.retired.extend(old);
-                    held.pending_slot = None;
                     held.generation = held.generation.saturating_add(1);
                     for t in created {
                         held.ring.push(RingSlot {
@@ -1069,6 +1083,33 @@ fn hudless_ring_grows_or_skips_until_both_fences_complete() {
         select_or_grow_slot(&quarantined, 0, 9, None, 3),
         SlotAction::Unavailable
     );
+}
+
+#[cfg(test)]
+#[test]
+fn both_textures_drawn_for_one_present_outlive_it() {
+    use std::sync::Arc;
+
+    let texture = |n: u32| RingSlot { texture: Arc::new(n), busy_until: 0, present_busy_until: 0 };
+    let mut state: HudlessState<Arc<u32>> = HudlessState::new();
+    state.ring = (0..3).map(texture).collect();
+    // The frame from the title's own picture, then the one that stands in for it.
+    let first = Arc::downgrade(&state.claim_slot(0));
+    let second = Arc::downgrade(&state.claim_slot(1));
+    assert!(slot_is_busy(state.ring[0].busy_until, state.ring[0].present_busy_until, 100, Some(100)));
+    let (generation, idx, val) = state.prepare_signal_state(0).unwrap();
+    assert_eq!((idx, val), (Some(1), 1));
+    state.finish_signal(generation, idx, val, 7, true);
+    let busy: Vec<_> = state.ring.iter().map(|s| (s.busy_until, s.present_busy_until)).collect();
+    assert_eq!(busy, [(1, 7), (1, 7), (0, 0)]);
+    // Frame generation goes off while the card still draws that frame.
+    assert!(state.retire_idle_ring().is_some());
+    for (completed, present) in [(0, 0), (1, 6), (0, 7)] {
+        drop(state.age_retired_at(completed, Some(present)));
+        assert!(first.upgrade().is_some() && second.upgrade().is_some(), "{completed} {present}");
+    }
+    drop(state.age_retired_at(1, Some(7)));
+    assert!(first.upgrade().is_none() && second.upgrade().is_none());
 }
 
 #[cfg(test)]
