@@ -268,6 +268,7 @@ fn every_control_on_every_page_has_a_name() {
             Page::Settings,
             Page::Console,
             Page::Versions,
+            Page::PcChecks,
             Page::About,
         ] {
             {
@@ -597,6 +598,7 @@ fn pages_survive_large_text_and_a_small_window() {
             Page::Settings,
             Page::Console,
             Page::Versions,
+            Page::PcChecks,
             Page::About,
         ] {
             h.state_mut().app.page = page;
@@ -1978,4 +1980,134 @@ fn the_recommended_settings_are_reviewed_before_they_are_set() {
     h.run_steps(3);
     assert_eq!(h.state().app.cfg.profile, ConsoleProfile::SeriesX);
     assert!(h.query_by_label("Put my settings back").is_none());
+}
+
+/// Draws until `done`, for what goes on beside the launcher.
+fn wait_for(h: &mut H, done: impl Fn(&H) -> bool) {
+    for _ in 0..600 {
+        if done(h) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        h.run_steps(1);
+    }
+    panic!("still not done after half a minute");
+}
+
+/// A made-up Windows PC with 32 GB of memory: `left_gb` for the game, on `kind` of drive.
+fn made_up_pc(app: &mut App, left_gb: u64, kind: larp_pccheck::DriveKind) {
+    use larp_pccheck::{Drive, PageFile, RamSpeed, SystemCommit};
+    use larpcity_launcher::core::pccheck::{Reading, Role};
+    const GIB: u64 = 1 << 30;
+    let drive = Drive {
+        id: "made-up".into(),
+        letter: Some(b'D'),
+        free: Some(300 * GIB),
+        kind: Some(kind),
+    };
+    app.sys.os = "Windows 11 (build 26100)".into();
+    app.sys.ram_mb = 32 << 10;
+    app.pc.made_up = Some(Reading {
+        commit: Some(SystemCommit { used: 0, limit: left_gb * GIB }),
+        page_files: Some(vec![PageFile { drive: Some(b'C'), size: GIB, most: GIB }]),
+        page_drives: vec![(b'C', 100 * GIB)],
+        ram_speed: Some(RamSpeed::At(6000)),
+        driver_date: None,
+        power_saver: Some(false),
+        drives: vec![(Role::Game, drive.clone()), (Role::Saves, drive)],
+    });
+}
+
+/// Home mentions what was found until the player has seen it; the page always shows it,
+/// with what to do and a button that opens the right place.
+#[test]
+fn the_pc_checks_say_what_to_do_and_home_mentions_them_once() {
+    use larp_pccheck::DriveKind;
+    use larpcity_launcher::core::Os;
+    const NOTE: &str = "the PC checks have advice for you";
+    let mut app = demo_app("ui-pc-checks");
+    app.os = Os::Windows;
+    made_up_pc(&mut app, 22, DriveKind::HardDisk);
+    let dirs = app.dirs.clone();
+    let mut h = harness(app, [1400.0, 800.0]);
+    assert!(has(&h, NOTE) && has(&h, "Memory left for the game, Drive."));
+    click(&mut h, "Show the PC checks");
+    assert_eq!(h.state().app.page, Page::PcChecks);
+    assert!(has(&h, "2 things worth a look."));
+    assert!(has(&h, "About 22 GB left. The game needs about 24 GB."));
+    assert!(has(&h, "D: for the game and your saves. Hard disk, 300 GB free."));
+    // Unknown things are there, and are not counted.
+    assert!(has(&h, "NOT KNOWN, AND NO SIGN OF A PROBLEM") && has(&h, "No graphics card recognised."));
+    click_in_view(&mut h, "Open Windows About page");
+    assert_eq!(h.state().app.opened, ["ms-settings:about"]);
+
+    // Looking again takes what the PC says then.
+    made_up_pc(&mut h.state_mut().app, 40, DriveKind::HardDisk);
+    click_in_view(&mut h, "Check again");
+    assert!(has(&h, "1 thing worth a look.") && !has(&h, "About 22 GB left"));
+
+    h.state_mut().app.page = Page::Home;
+    h.run_steps(3);
+    assert!(has(&h, NOTE) && !has(&h, "Memory left for the game"));
+    click(&mut h, "Do not mention it again");
+    assert!(!has(&h, NOTE));
+    assert_eq!(Config::load(&dirs).pc_checks_seen, ["drive-D"]);
+    // Something new is mentioned, without what the player knows already.
+    made_up_pc(&mut h.state_mut().app, 22, DriveKind::HardDisk);
+    h.state_mut().app.check_pc_again();
+    h.run_steps(3);
+    assert!(has(&h, NOTE) && has(&h, "advice for you: Memory left for the game."));
+    // A danger is mentioned whatever was dismissed.
+    h.state_mut().app.pc_findings_seen();
+    made_up_pc(&mut h.state_mut().app, 8, DriveKind::HardDisk);
+    h.state_mut().app.check_pc_again();
+    h.run_steps(3);
+    assert!(has(&h, "Warning: something on this PC can end the game."));
+    assert!(!has(&h, "Do not mention it again"));
+}
+
+/// Only a danger is asked about, once, and every answer is in reach of the keyboard.
+#[test]
+fn play_asks_first_only_when_the_pc_can_end_the_game() {
+    use larp_pccheck::DriveKind;
+    const QUESTION: &str = "The game may not run well on this PC right now";
+    let running = |h: &H| h.state().app.running.is_some();
+
+    let mut app = demo_app("ui-pc-play");
+    made_up_pc(&mut app, 8, DriveKind::Ssd);
+    let mut h = harness(app, [1024.0, 640.0]);
+    h.state_mut().app.play();
+    h.run_steps(3);
+    assert!(has(&h, QUESTION) && has(&h, "About 8 GB left") && !running(&h));
+    click(&mut h, "Cancel");
+    assert!(!has(&h, QUESTION) && !running(&h));
+    h.state_mut().app.play();
+    h.run_steps(3);
+    tab_to(&mut h, "Play anyway");
+    press(&mut h, Key::Tab);
+    press(&mut h, Key::Enter);
+    assert!(!running(&h) && h.state().app.page == Page::PcChecks, "the checks are shown");
+    h.state_mut().app.play();
+    h.run_steps(3);
+    click(&mut h, "Play anyway");
+    assert!(running(&h) && !has(&h, QUESTION), "{:?}", h.state().app.notices);
+    h.state_mut().app.stop();
+    wait_for(&mut h, |h| h.state().app.running.is_none());
+    // The player has answered; the next PLAY starts.
+    h.state_mut().app.play();
+    assert!(running(&h));
+    h.state_mut().app.stop();
+    wait_for(&mut h, |h| h.state().app.running.is_none());
+
+    // Worth a look is not a reason to ask, and neither is what is not known.
+    let mut app = demo_app("ui-pc-play-look");
+    made_up_pc(&mut app, 22, DriveKind::HardDisk);
+    app.play();
+    assert!(app.running.is_some() && app.pc.question.is_none(), "{:?}", app.notices);
+    app.stop();
+    let mut app = demo_app("ui-pc-play-unknown");
+    app.pc.made_up = Some(Default::default());
+    app.play();
+    assert!(app.running.is_some() && app.pc.question.is_none(), "{:?}", app.notices);
+    app.stop();
 }

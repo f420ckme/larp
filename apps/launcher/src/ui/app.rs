@@ -35,6 +35,7 @@ pub enum Page {
     Settings,
     Console,
     Versions,
+    PcChecks,
     About,
 }
 
@@ -54,6 +55,7 @@ impl Page {
             Page::Settings => "Settings",
             Page::Console => "Console",
             Page::Versions => "Versions",
+            Page::PcChecks => "PC checks",
             Page::About => "About",
         }
     }
@@ -109,6 +111,9 @@ pub enum Msg {
     Update(Result<Option<update::UpdateInfo>, String>),
     Folder(Pick, Option<String>),
     ShaderHeap(PathBuf, u64, Result<crate::core::shaderheap::ShaderHeap, String>),
+    ShaderCache(PathBuf, u64, crate::core::shaderheap::CacheLimit),
+    /// What the PC checks asked the system for, and which asking it answers.
+    PcRead(u64, crate::core::pccheck::Reading),
     /// Something started in the background went wrong: a link or folder that was
     /// not opened, a file dialog that could not be shown.
     Problem(String),
@@ -127,6 +132,7 @@ pub struct Task {
 
 pub mod own_folder;
 mod own_settings;
+pub mod pc_checks;
 pub mod verify;
 pub mod shader_heap;
 
@@ -220,6 +226,7 @@ pub struct App {
     /// NVIDIA's shader heap, as larp.exe last read it.
     pub shader_heap: Option<shader_heap::Look>,
     shader_heap_request: u64,
+    pub pc: pc_checks::PcChecks,
     pub console: ConsoleBuffer,
     pub notices: Vec<Notice>,
     pub confirm: Option<Confirm>,
@@ -396,6 +403,7 @@ impl App {
             shader_heap_started: std::time::Instant::now(),
             shader_heap: None,
             shader_heap_request: 0,
+            pc: Default::default(),
             console: ConsoleBuffer::default(),
             notices: Vec::new(),
             confirm: None,
@@ -1438,6 +1446,9 @@ impl App {
     /// Starts the game; with the save sync on, newer saves are brought in first.
     pub fn play(&mut self) {
         let ready = self.can_play().is_ok();
+        if ready && self.asks_about_pc() {
+            return;
+        }
         // A sync that runs may be replacing the saves right now: `start_game` looks then.
         if ready && self.sync.idle() && self.asks_about_saves() {
             return;
@@ -1955,11 +1966,14 @@ impl App {
         self.report(result, |_| String::new());
     }
     pub fn open_power_settings(&mut self) {
+        self.open_windows_page(links::WindowsPage::Power);
+    }
+    pub fn open_windows_page(&mut self, page: links::WindowsPage) {
         let result = if self.dry_open {
-            self.opened.push(links::POWER_SETTINGS_URI.to_owned());
+            self.opened.push(page.uri().to_owned());
             Ok(())
         } else {
-            links::open_power_settings(self.open_failed())
+            links::open_windows_page(page, self.open_failed())
         };
         self.report(result, |_| String::new());
     }
@@ -2039,6 +2053,8 @@ impl App {
                 Msg::Folder(pick, Some(dir)) => self.folder_picked(pick, dir),
                 Msg::Folder(_, None) => {}
                 Msg::ShaderHeap(exe, request, answer) => self.shader_heap_read(exe, request, answer),
+                Msg::ShaderCache(exe, request, cache) => self.shader_cache_read(exe, request, cache),
+                Msg::PcRead(request, reading) => self.pc_read(request, reading),
                 Msg::Problem(why) => self.notify(NoticeKind::Error, why),
             }
         }
@@ -2061,6 +2077,7 @@ impl App {
                 self.session_ended(run, ended);
             }
         }
+        self.look_at_pc();
         self.look_at_shader_heap();
         let copying = self.poll_copies();
         let syncing = self.poll_sync();
@@ -2153,6 +2170,12 @@ impl App {
                 "install update download rollback release build",
                 "Page",
                 Action::Go(Page::Versions),
+            ),
+            e(
+                "PC checks",
+                "page file memory ram driver ssd hard disk crash stutter slow problem health",
+                "Page",
+                Action::Go(Page::PcChecks),
             ),
             e(
                 "About",
@@ -2278,6 +2301,9 @@ impl App {
                 self.page = page;
                 if page == Page::Versions && self.releases.is_none() {
                     self.refresh_releases(false);
+                }
+                if page == Page::PcChecks {
+                    self.check_pc_again();
                 }
             }
             Action::Play => self.play(),

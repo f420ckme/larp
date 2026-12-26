@@ -27,6 +27,19 @@ If another Larp folder is set already, because you unpacked a new version beside
 - The launcher stays open while you play. **While the game runs** in Settings, under Game and folders, minimises it instead; it comes back when the game ends, also when the start failed. It is not closed, because then the frame rate of the session, the message about a crash and **STOP** would be lost, and a launcher opened again would not know that the game runs. On Linux with Wayland a program cannot bring its own window back, so open it from the taskbar there.
 - The banner is the picture your game's manifest names. Right-click it, or use **Banner picture** in Settings, to choose another picture of your own; only its path is remembered.
 
+### PC checks
+
+**PC checks**, at the lower edge of the window, says what on this PC can make the game crash or stutter, and what to do about it. The launcher only looks. It needs no administrator rights, changes nothing and sends nothing; a button opens the page of Windows or of the launcher where you change it yourself.
+
+- **Memory left for the game**: what Windows can still hand out, with what the page file can grow by. A run takes about 24 GB. If less is left, the advice names the drive that is too full, or says how to let Windows choose the size of the page file.
+- **Memory of the PC (RAM)** and **Speed of the memory**: 16 GB or less, and memory that runs slower than it is made for (XMP or EXPO is off).
+- **Graphics card** and **Graphics driver**: a card LARP does not support, too little card memory for the chosen console, a driver older than a year. If the PC has more than one card, the first one named is the one the checks are for.
+- **NVIDIA shader heap** and **NVIDIA shader cache**, on NVIDIA cards.
+- **Drive**: one line for each drive with the game, LARP, the cache or the saves. A hard disk, less than 10 GB free for the cache, or almost nothing free for the saves is said.
+- **Windows** and **Power plan**.
+
+What cannot be read is listed as not known. That is no sign of a problem. Home has a line when there is something new to look at, until you choose **Do not mention it again**. Before **PLAY** you are asked only when less memory is left than the smallest run needs (20 GB), or when the next save may not fit on its drive; **Play anyway** starts the game and is remembered until the launcher closes. On Linux only the memory and the graphics card are checked.
+
 ## Versions
 
 The launcher reads your graphics card once and offers the build for it:

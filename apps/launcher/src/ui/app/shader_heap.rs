@@ -5,7 +5,8 @@
 use super::{App, Msg, Page};
 use crate::core::Os;
 use crate::core::gpu::{Adapter, Vendor};
-use crate::core::shaderheap::{self, ShaderHeap};
+use crate::core::pccheck::Heap;
+use crate::core::shaderheap::{self, CacheLimit, ShaderHeap};
 use std::path::PathBuf;
 
 /// What the driver was last asked.
@@ -16,12 +17,14 @@ pub struct Look {
     request: u64,
     /// None yet while larp.exe is still reading.
     answer: Option<Result<ShaderHeap, String>>,
+    /// The limit of the driver's shader cache, when it was said.
+    cache: Option<CacheLimit>,
 }
 
 impl Look {
     /// An installed executable is being asked for its current shader heap.
     pub fn pending(exe: PathBuf, request: u64) -> Self {
-        Self { exe, request, answer: None }
+        Self { exe, request, answer: None, cache: None }
     }
 
     fn finish(&mut self, exe: &std::path::Path, request: u64, answer: Result<ShaderHeap, String>) {
@@ -46,7 +49,7 @@ impl App {
     /// Asks once for each Larp folder. Never for a made-up player: the driver is that of
     /// the person at the keyboard.
     pub(super) fn look_at_shader_heap(&mut self) {
-        if !matches!(self.page, Page::Home | Page::Settings)
+        if !matches!(self.page, Page::Home | Page::Settings | Page::PcChecks)
             || !self.user.is_real()
             || self.shader_heap_card().is_none()
         {
@@ -94,7 +97,10 @@ impl App {
         self.shader_heap = Some(Look::pending(exe.clone(), request));
         let (tx, wake) = (self.tx.clone(), self.wake.clone());
         std::thread::spawn(move || {
-            let answer = shaderheap::read(&exe);
+            let (answer, cache) = shaderheap::read(&exe);
+            if let Some(cache) = cache {
+                let _ = tx.send(Msg::ShaderCache(exe.clone(), request, cache));
+            }
             let _ = tx.send(Msg::ShaderHeap(exe, request, answer));
             wake();
         });
@@ -105,6 +111,38 @@ impl App {
     pub fn shader_heap_read(&mut self, exe: PathBuf, request: u64, answer: Result<ShaderHeap, String>) {
         if let Some(look) = &mut self.shader_heap {
             look.finish(&exe, request, answer);
+        }
+    }
+
+    /// The limit of the driver's shader cache, for the same read.
+    pub fn shader_cache_read(&mut self, exe: PathBuf, request: u64, cache: CacheLimit) {
+        if let Some(look) = &mut self.shader_heap
+            && look.exe == exe
+            && look.request == request
+        {
+            look.cache = Some(cache);
+        }
+    }
+
+    pub(super) fn shader_cache_limit(&self) -> Option<CacheLimit> {
+        self.current_shader_heap()?.cache
+    }
+
+    /// The shader heap as the PC checks take it.
+    pub(super) fn shader_heap_state(&self) -> Heap {
+        if self.shader_heap_card().is_none() {
+            return Heap::NotForThisCard;
+        }
+        if !self.larp_installed() {
+            return Heap::NotInstalled;
+        }
+        match self.current_shader_heap().map(|look| &look.answer) {
+            Some(Some(Ok(heap))) => Heap::Known {
+                too_small: heap.too_small(),
+                line: self.shader_heap_line().unwrap_or_default(),
+            },
+            Some(Some(Err(_))) => Heap::Failed,
+            Some(None) | None => Heap::Asking,
         }
     }
 

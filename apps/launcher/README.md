@@ -34,6 +34,7 @@ It finds your graphics card, offers the LARP build made for it, downloads and ch
 | Links | Support on Ko-fi, Website (larpcity.xyz, the one community link), About. |
 | Discord | Rich presence, off until enabled and an application ID is set; the section is shown only when already configured. |
 | Launcher updates | A notice only, from an address already configured; it never downloads or replaces the launcher. |
+| PC checks | A page that says in plain words what on the PC can make the game crash or stutter (memory Windows can still hand out and the page file, RAM and its speed, card, driver age, NVIDIA shader heap and cache, hard disk or SSD and free space, Windows version, power plan) and what to do about each. Read-only, without administrator rights; what cannot be read is "not known", never a fault. PLAY asks first only when the game would run out of memory or the next save may not fit. |
 | NVIDIA shader heap | Windows with an NVIDIA card: Settings says whether it is set for `larp.exe`, the size recommended for the card's memory, and has the command to copy for an administrator's PowerShell. Home has a note while it is too small. |
 
 ## Accessibility

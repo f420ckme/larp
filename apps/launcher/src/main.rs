@@ -32,7 +32,7 @@ struct Tour {
     mods: Vec<larpcity_launcher::core::mods::Mod>,
 }
 
-const SCREENS: [&str; 28] = [
+const SCREENS: [&str; 29] = [
     "onboarding-1-folder",
     "onboarding-2-game",
     "onboarding-3-window",
@@ -45,6 +45,7 @@ const SCREENS: [&str; 28] = [
     "settings-larp",
     "console",
     "versions",
+    "pc-checks",
     "about",
     "search",
     "home-keyboard-focus",
@@ -191,6 +192,7 @@ impl Tour {
                 }
             }
             "versions" => app.page = Page::Versions,
+            "pc-checks" => app.page = Page::PcChecks,
             "about" => app.page = Page::About,
             _ => {
                 app.page = Page::Home;
@@ -377,6 +379,9 @@ fn main() -> eframe::Result {
         App::for_player(dirs, Net::new(false), card)
     };
     app.dry_open = touring;
+    if demo {
+        app.pc.made_up = Some(larpcity_launcher::core::pccheck::Reading::example());
+    }
     for card in &app.gpu.adapters {
         startup.note(&format!("{}, driver {}", card.name, card.driver));
     }
