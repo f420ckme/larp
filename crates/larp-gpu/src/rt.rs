@@ -967,7 +967,8 @@ static C: [AtomicU64; C_PREBUILD_ZERO + Refusal::ALL.len()] = [const { AtomicU64
 
 /// Per program of the site table (`larp_shader::emit::sites::program`): its structure
 /// views bound to a host top level, to the empty one, its dispatches dropped before the host
-/// side was ready, and its dispatches bound with its walks.
+/// side was ready or a top level they trace was built ([`unbuilt`]), and its dispatches bound with
+/// its walks.
 const P_BOUND_HOST: usize = 0;
 const P_BOUND_EMPTY: usize = 1;
 const P_DROPPED: usize = 2;
@@ -1745,9 +1746,9 @@ pub(crate) fn released(at: usize, len: usize) {
 }
 
 /// The host GPU address of the top level a structure view names, for a translated query
-/// (`draw.rs`): the host structure mapped at `title`, else our empty one; kept alive with
-/// what it holds until `list` is reset. `None` before [`Ready`] is made: the dispatch is
-/// dropped. Counted for the program `hash` (as logs name it), whose structure view `view`
+/// (`draw.rs`): the host structure mapped at `title`, else our empty one (a dispatch [`unbuilt`]
+/// leaves out does not come here); kept alive with what it holds until `list` is reset. `None`
+/// before [`Ready`] is made: the dispatch is dropped. Counted for the program `hash` (as logs name it), whose structure view `view`
 /// (its slot: `sites::view_slot` for a program of the table, the `k` a replacement's
 /// declaration gives otherwise) this is.
 ///
@@ -1809,6 +1810,90 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
     count(hash, P_BOUND_EMPTY);
     Some((ready.empty_gpu, pool))
 }
+
+// ---- dispatches that trace a top level still to be built ----
+
+/// The program that never ends on the empty structure on some Radeon cards.
+const ENDLESS_ON_EMPTY: &str = "3592426e3e9142d8";
+
+/// Whether a dispatch of the program `hash` that traces a top level the title has not built yet is
+/// left out: [`ENDLESS_ON_EMPTY`] on AMD cards under Windows; `LARP_DROP_UNBUILT_RT` decides for
+/// every program and card.
+///
+/// Right after a new shader cache the title records its first top levels some seconds after the
+/// first dispatches that trace them. [`structure`] gives those the empty one, on which every ray
+/// misses, and [`ENDLESS_ON_EMPTY`] never ends: the device is lost (0x887A0006) while the world
+/// loads. The other programs end on it, so they run and write their outputs as before. Found by
+/// Olivia in SousaTrashBin's fork (747eec1693) and taken over by VGLALALA (48c2cb4d7a).
+pub(crate) fn leaves_unbuilt_out(hash: &str) -> bool {
+    static ASKED: OnceLock<Option<bool>> = OnceLock::new();
+    let asked = *ASKED.get_or_init(|| larp_core::switch::asked("LARP_DROP_UNBUILT_RT"));
+    leaves_out_for(asked, hash, crate::host::host_vendor(), larp_core::wine::on_wine())
+}
+
+/// [`leaves_unbuilt_out`] for a value of the switch, a card's vendor id and whether Wine runs us.
+fn leaves_out_for(asked: Option<bool>, hash: &str, vendor: u32, wine: bool) -> bool {
+    const AMD: u32 = 0x1002;
+    asked.unwrap_or(hash == ENDLESS_ON_EMPTY && vendor == AMD && !wine)
+}
+
+/// Whether a dispatch of the program `hash` that traces the top level at `title` is to be left
+/// out ([`leaves_unbuilt_out`]): the address lies in the title's structure memory, where a top
+/// level is still to come, and none is built there. A build counts from its recording on, so one
+/// earlier in the same list does. At any other address no build of the title's can follow: the
+/// empty one is traced there.
+pub(crate) fn unbuilt(title: u64, hash: &str) -> bool {
+    say_left_out();
+    // (The two locks one after the other: a top level is there nearly always.)
+    let built = map_read().as_ref().and_then(|m| m.get(&title)).is_some_and(|s| s.top);
+    if built || !in_blocks(&blocks().by_gpu, title, |b| b.len) {
+        return false;
+    }
+    count(hash, P_DROPPED);
+    LEFT_OUT_IN.store(crate::frame::current(), Ordering::Relaxed);
+    if LEFT_OUT.fetch_add(1, Ordering::Relaxed) == 0 {
+        tracing::warn!(
+            hash,
+            structure = format_args!("{title:#x}"),
+            "host ray tracing: a dispatch traces a structure the title has not built yet; such dispatches are left out \
+             until it is built (LARP_DROP_UNBUILT_RT=0 runs them on an empty structure)"
+        );
+    }
+    true
+}
+
+/// Whether `at` lies in one of `blocks` (by address, `len` bytes each).
+fn in_blocks<T>(blocks: &BTreeMap<u64, T>, at: u64, len: impl Fn(&T) -> u64) -> bool {
+    blocks.range(..=at).next_back().is_some_and(|(&from, b)| at - from < len(b))
+}
+
+/// Dispatches left out by [`unbuilt`], the frame of the last one, and how many the log has told.
+static LEFT_OUT: AtomicU64 = AtomicU64::new(0);
+static LEFT_OUT_IN: AtomicU64 = AtomicU64::new(0);
+static LEFT_OUT_TOLD: AtomicU64 = AtomicU64::new(0);
+
+/// Says how many dispatches were left out, once the frame of the last one is over.
+fn say_left_out() {
+    let (n, told) = (LEFT_OUT.load(Ordering::Relaxed), LEFT_OUT_TOLD.load(Ordering::Relaxed));
+    if tells_left_out(n, told, LEFT_OUT_IN.load(Ordering::Relaxed), crate::frame::current())
+        && LEFT_OUT_TOLD.compare_exchange(told, n, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+    {
+        tracing::info!(
+            dispatches = n,
+            "host ray tracing: dispatches left out so far because the title had not built the structure they trace"
+        );
+    }
+}
+
+/// Whether [`say_left_out`] has a line to write: some were left out in a frame before `frame`, and
+/// at least twice as many as the log has told, so a long run of them makes few lines.
+fn tells_left_out(n: u64, told: u64, last: u64, frame: u64) -> bool {
+    n != 0 && n >= told.saturating_mul(2) && n != told && last != frame
+}
+
+#[cfg(test)]
+#[path = "rt/unbuilt_tests.rs"]
+pub(crate) mod unbuilt_tests;
 
 // ---- the prebuilt structures' buffers ----
 
@@ -9163,7 +9248,7 @@ pub(crate) fn report(frames: f64) {
         let per = |i: usize| n[i] as f64 / frames;
         programs.push(format!(
             "{hash:016x}: structure views bound to a host top level {:.2}, to the empty one {:.2}, dispatches \
-             dropped before the host side was ready {:.2}, bound with its walks {:.2}; sites with a candidate \
+             dropped before the host side or a structure was ready {:.2}, bound with its walks {:.2}; sites with a candidate \
              body (lanes over these frames): {}",
             per(P_BOUND_HOST),
             per(P_BOUND_EMPTY),
@@ -9176,7 +9261,7 @@ pub(crate) fn report(frames: f64) {
         let per = |i: usize| n[i] as f64 / frames;
         programs.push(format!(
             "{hash}: (a replacement with declared structure views) structure views bound to a host top level \
-             {:.2}, to the empty one {:.2}, dispatches dropped before the host side was ready {:.2}",
+             {:.2}, to the empty one {:.2}, dispatches dropped before the host side or a structure was ready {:.2}",
             per(P_BOUND_HOST),
             per(P_BOUND_EMPTY),
             per(P_DROPPED),

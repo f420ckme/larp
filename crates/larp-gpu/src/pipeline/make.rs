@@ -6758,6 +6758,9 @@ pub(crate) mod testing {
 mod window_visibility_test;
 
 #[cfg(test)]
+mod unbuilt_structures_test;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

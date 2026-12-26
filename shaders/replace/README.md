@@ -371,7 +371,7 @@ their translated shaders until a matching wide build is available.
   16-bit shader operations`): the translation runs instead.
 - Diagnostics report: in `host ray tracing, query programs per frame`, per program
   with declared views, `(a replacement with declared structure views)` and its views bound to a host top level,
-  to the empty one, and its dispatches dropped before the host side was ready.
+  to the empty one, and its dispatches dropped before the host side was ready or a structure they trace was built.
 - Diagnostics report: `shader replacements (since the start)` with the counts, `without_translation` among them.
 - Diagnostics report: `host ray tracing: structures in view-heap slots`: slots showing a host top level and the
   empty one, slots made before the host side was ready, remakes after a build retired and run, dispatches of

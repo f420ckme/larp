@@ -7042,6 +7042,19 @@ impl State {
         crate::descriptor::view(table + u64::from(dword) * 4).as_ref().and_then(crate::bvh::structure_view)
     }
 
+    /// Whether a dispatch of `p` traces a top level the title has not built yet and is left out for
+    /// it (`crate::rt::unbuilt`).
+    fn traces_unbuilt(&self, p: &HostPipeline) -> bool {
+        p.stages.iter().any(|s| {
+            s.plan.structures
+                && crate::rt::leaves_unbuilt_out(&s.shader.hash)
+                && s.plan.structure_user.iter().flatten().any(|&(slot, dword)| {
+                    self.structure_view_address(true, slot, dword)
+                        .is_some_and(|title| crate::rt::unbuilt(title, &s.shader.hash))
+                })
+        })
+    }
+
     /// Word `entry` of the list this bind built for the table at root
     /// parameter `slot` (`USER_TABLE_WORD`): what the program would read from
     /// `t<SLOT_TABLES>` there. The title's null view's slot
@@ -7496,6 +7509,11 @@ impl State {
     /// draws and dispatches call).
     fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
+        // Before anything is recorded or noted: a dispatch left out leaves nothing behind.
+        // (Only compute programs trace.)
+        if compute && self.traces_unbuilt(p) {
+            return false;
+        }
         // Freed memory held for the lists that may read it: live from here,
         // before any address is looked up, and not from the first tables
         // read through lists only (`HostList::hold_copy` has the commands

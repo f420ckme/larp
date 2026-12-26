@@ -242,6 +242,12 @@ pub(crate) fn host_vendor() -> u32 {
     HOST_VENDOR.load(Ordering::Relaxed)
 }
 
+/// Notes the host's vendor, for a test in a process of its own that makes no device.
+#[cfg(test)]
+pub(crate) fn host_vendor_for_test(vendor: u32) {
+    HOST_VENDOR.store(vendor, Ordering::Relaxed);
+}
+
 /// Whether the host is an Intel GPU on Windows' own D3D12 (`VendorId == 0x8086`, not under
 /// Wine): Intel's Windows driver and compiler (`igc-default64.dll`), which the workarounds
 /// for an Arc card are for (#2246). One relaxed load on any other host.
