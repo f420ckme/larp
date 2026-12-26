@@ -363,6 +363,8 @@ const RUNTIME_ONLY: &[&str] = &[
     // Runtime capture texture ownership, not a title pipeline description.
     "LARP_FG_HUDLESS_LAZY",
     "LARP_FG_EDGE_FIX",
+    // Existing presenter fence retirement only, not title shader identity.
+    "LARP_FG_ASIDE_RETIRE",
     // Whether MVFG is given the picture without the interface (`dlssfg`
     // `mvfg_interface_on`): which picture an internal pass reads. No title
     // pipeline's description or translation follows from it.
@@ -1854,6 +1856,8 @@ mod tests {
             ("LARP_DESCRIPTOR_STRIPES", "1"),
             ("LARP_COPY_MEMO", "0"),
             ("LARP_COPY_MEMO", "1"),
+            ("LARP_FG_ASIDE_RETIRE", "0"),
+            ("LARP_FG_ASIDE_RETIRE", "1"),
             ("LARP_OPT_SKIP_UNTOUCHED_LISTS", "0"),
             ("LARP_OPT_SKIP_UNTOUCHED_LISTS", "1"),
             ("LARP_OPT_COPY_BATCH", "0"),

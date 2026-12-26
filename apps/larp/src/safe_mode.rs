@@ -1083,6 +1083,12 @@ pub fn plan(safe: bool, strict: bool, cache_dir: &Path, given: Given) -> Plan {
             value: "0".to_owned(),
             why: "restore uncapped staging and normal idle retirement while recovering",
         },
+        // Completed manual FG retirement while its presenter steps aside.
+        Override {
+            var: "LARP_FG_ASIDE_RETIRE",
+            value: "0".to_owned(),
+            why: "keep the ordinary frame generation retirement cadence",
+        },
         Override {
             var: "LARP_DISPLAY_MODE",
             value: "windowed".to_owned(),
@@ -1367,6 +1373,7 @@ mod tests {
         assert_eq!(value(&plan, "LARP_FG_PARKED_MVFG_TRIM"), Some("0"));
         assert_eq!(value(&plan, "LARP_MFG_UNLOCKER_DLL"), Some(""));
         assert_eq!(value(&plan, "LARP_NIS_IDLE_COPY_TRIM"), Some("0"));
+        assert_eq!(value(&plan, "LARP_FG_ASIDE_RETIRE"), Some("0"));
         assert_eq!(value(&plan, "LARP_FRAME_GENERATION"), Some("off"));
         assert_eq!(value(&plan, "LARP_MVFG_HISTORY_MEMBER_REUSE"), Some("0"));
         assert_eq!(value(&plan, "LARP_FG_PICTURE_REUSE"), Some("0"));
@@ -1439,6 +1446,18 @@ mod tests {
             }
         }
         assert_eq!(value(&plan(false, false, &cache(), Given::default()), "LARP_RT_DECODE_IDLE_TRIM"), None);
+    }
+
+    #[test]
+    fn safe_recovery_disables_experimental_completed_aside_retirement() {
+        for (safe, strict) in [(true, false), (true, true), (false, true)] {
+            let p = plan(safe, strict, &cache(), Given::default());
+            for p in [p.clone(), p.clone().from_previous_crash(false), p.from_previous_crash(true)] {
+                assert_eq!(value(&p, "LARP_FG_ASIDE_RETIRE"), Some("0"));
+                assert_eq!(p.overrides.iter().filter(|o| o.var == "LARP_FG_ASIDE_RETIRE").count(), 1);
+            }
+        }
+        assert_eq!(value(&plan(false, false, &cache(), Given::default()), "LARP_FG_ASIDE_RETIRE"), None);
     }
 
     #[test]

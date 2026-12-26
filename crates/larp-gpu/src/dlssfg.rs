@@ -2702,6 +2702,131 @@ impl GapHistory {
     }
 }
 
+fn aside_retirement_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::asked("LARP_FG_ASIDE_RETIRE").unwrap_or(false))
+}
+
+/// Off-lock drop is restricted to a presenter that has never served an SDK generator
+/// or had a proxy/Streamline route available. The old normal run path is unchanged.
+fn mvfg_retirement_only(previous: bool, generator: Generator, proxy: bool, streamline: bool) -> bool {
+    previous && generator == Generator::Mvfg && !proxy && !streamline
+}
+
+fn aside_retirement_pressure(figures: Option<crate::cardmem::Figures>) -> bool {
+    figures.is_some_and(|f| f.budget != 0 && f.used > f.target())
+}
+
+/// Identical completed-fence threshold to Presenting::run, but only on the idle
+/// early-aside path. All retirement entries are inserted in monotonically
+/// increasing sent order. No allocation/fence lookup on a declined gate.
+fn take_aside_retired<T>(
+    retiring: &mut Vec<(u64, T)>,
+    eligible: bool,
+    pressure: impl FnOnce() -> bool,
+    completed: impl FnOnce() -> u64,
+) -> Vec<(u64, T)> {
+    if !eligible || retiring.is_empty() || !pressure() {
+        return Vec::new();
+    }
+    let finished = completed();
+    if fence_device_removed(finished) {
+        return Vec::new();
+    }
+    let n = retiring.partition_point(|(value, _)| *value <= finished);
+    if n == retiring.len() {
+        std::mem::take(retiring)
+    } else {
+        retiring.drain(..n).collect()
+    }
+}
+
+fn finish_early_aside<G, T>(presenting: G, retired: Vec<T>, result: bool) -> bool {
+    drop(presenting);
+    drop(retired);
+    result
+}
+
+#[cfg(test)]
+mod aside_retirement_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn only_a_never_sdk_or_proxy_mvfg_presenter_is_eligible() {
+        assert!(mvfg_retirement_only(true, Generator::Mvfg, false, false));
+        for g in [Generator::Dlss, Generator::Fsr, Generator::Ditto] {
+            assert!(!mvfg_retirement_only(true, g, false, false));
+        }
+        assert!(!mvfg_retirement_only(true, Generator::Mvfg, true, false));
+        assert!(!mvfg_retirement_only(true, Generator::Mvfg, false, true));
+        assert!(!mvfg_retirement_only(false, Generator::Mvfg, false, false));
+    }
+
+    #[test]
+    fn completed_prefix_only_and_order_stays_the_same_when_generation_resumes() {
+        let mut old = vec![(3, "old picture"), (4, "old inputs"), (4, "old context"), (7, "in flight")];
+        assert_eq!(take_aside_retired(&mut old, true, || true, || 4),
+            [(3, "old picture"), (4, "old inputs"), (4, "old context")]);
+        assert_eq!(old, [(7, "in flight")]);
+        assert!(take_aside_retired(&mut old, true, || true, || 6).is_empty());
+        old.push((8, "resumed generation"));
+        assert_eq!(take_aside_retired(&mut old, true, || true, || 7), [(7, "in flight")]);
+        assert_eq!(old, [(8, "resumed generation")]);
+        assert_eq!(take_aside_retired(&mut old, true, || true, || 8), [(8, "resumed generation")]);
+        assert!(old.is_empty());
+    }
+
+    #[test]
+    fn no_pressure_no_owner_or_removed_device_never_drain() {
+        let mut old = vec![(3, ())];
+        assert!(take_aside_retired(&mut old, false, || panic!("pressure"), || panic!("fence")).is_empty());
+        assert!(take_aside_retired(&mut old, true, || false, || panic!("fence")).is_empty());
+        assert!(take_aside_retired(&mut old, true, || true, || u64::MAX).is_empty());
+        assert_eq!(old.len(), 1);
+        assert!(take_aside_retired::<()>(&mut Vec::new(), true, || panic!("pressure"), || panic!("fence")).is_empty());
+        let f = crate::cardmem::Figures { budget: 4 << 30, system: 4 << 30, used: 0 };
+        assert!(!aside_retirement_pressure(None));
+        assert!(!aside_retirement_pressure(Some(crate::cardmem::Figures { budget: 0, used: u64::MAX, ..f })));
+        assert!(!aside_retirement_pressure(Some(crate::cardmem::Figures { used: f.target(), ..f })));
+        assert!(aside_retirement_pressure(Some(crate::cardmem::Figures { used: f.target()+1, ..f })));
+    }
+
+    #[test]
+    fn completed_owner_drops_after_guard_but_active_and_pending_stay() {
+        struct Probe {
+            state: std::sync::Weak<Mutex<bool>>,
+            dropped: Arc<AtomicBool>,
+            dropped_locked: Arc<AtomicBool>,
+        }
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                let state = self.state.upgrade().unwrap();
+                self.dropped_locked.store(state.try_lock().is_err(), Ordering::Relaxed);
+                self.dropped.store(true, Ordering::Relaxed);
+            }
+        }
+        let state = Arc::new(Mutex::new(true)); // existing reset state
+        let dropped = Arc::new(AtomicBool::new(false));
+        let dropped_locked = Arc::new(AtomicBool::new(false));
+        let make = || Arc::new(Probe { state: Arc::downgrade(&state), dropped: dropped.clone(), dropped_locked: dropped_locked.clone() });
+        let old = make();
+        let old_id = Arc::downgrade(&old);
+        let active = make();
+        let active_id = Arc::downgrade(&active);
+        let mut retiring = vec![(2, old), (5, active.clone())];
+        let held = state.lock().unwrap();
+        let retired = take_aside_retired(&mut retiring, true, || true, || 2);
+        assert!(old_id.upgrade().is_some() && !dropped.load(Ordering::Relaxed));
+        assert!(!finish_early_aside(held, retired, false));
+        assert!(dropped.load(Ordering::Relaxed) && !dropped_locked.load(Ordering::Relaxed));
+        assert!(old_id.upgrade().is_none());
+        assert!(active_id.upgrade().is_some() && Arc::ptr_eq(&active, &retiring[0].1));
+        assert!(*state.lock().unwrap());
+        drop((retiring, active));
+    }
+}
+
 /// Everything the presenting side has, under one lock: the thread that
 /// presents the title's frames and [`pacer`] take turns.
 struct Presenting {
@@ -2728,6 +2853,8 @@ struct Presenting {
     refused: Option<Made>,
     /// Things lists of ours name, each until our fence passes its value.
     retiring: Vec<(u64, Box<dyn std::any::Any + Send>)>,
+    /// Sticky eligibility for off-lock early-aside cleanup; never re-enabled across a provider change.
+    only_manual_mvfg: bool,
     /// MVFG's descriptor tables still named by lists of ours not yet run.
     mvfg_tables: crate::mvfg::Ledger,
     /// The player's car's marks for FSR's generation ([`crate::fgcar`]).
@@ -3614,6 +3741,7 @@ impl Presenting {
             last_present_succeeded: false,
             refused: None,
             retiring: Vec::new(),
+            only_manual_mvfg: true,
             mvfg_tables: Default::default(),
             car: None,
             waiting: VecDeque::new(),
@@ -5311,6 +5439,10 @@ pub(crate) fn present(
         disable_midframe();
         return false;
     };
+    let trim_aside = aside_retirement_on();
+    if trim_aside {
+        p.only_manual_mvfg = mvfg_retirement_only(p.only_manual_mvfg, generator, proxy.is_some(), crate::slfg::ready());
+    }
     if p.swap_chain != *swap_chain {
         p.swap_chain = swap_chain.clone();
     }
@@ -5340,11 +5472,40 @@ pub(crate) fn present(
         crate::mvfg::skipped(&mut p.anew, &mut p.earlier);
         false
     };
+    let early_aside = |mut presenting: MutexGuard<'_, Option<Presenting>>, counter: &AtomicU64| {
+        let p = presenting.as_mut().expect("early aside has a presenter");
+        let result = aside(p, counter);
+        let fence = &p.fence;
+        let retired = take_aside_retired(
+            &mut p.retiring,
+            trim_aside && p.only_manual_mvfg,
+            || aside_retirement_pressure(crate::cardmem::last_figures()),
+            // SAFETY: the live presenter's own graphics fence, after catch_up.
+            || unsafe { fence.GetCompletedValue() },
+        );
+        let count = retired.len();
+        let result = finish_early_aside(presenting, retired, result);
+        if count != 0 {
+            tracing::info!(count, "MVFG frame generation: let go of completed retirement entries while stepping aside, with the card over its target");
+        }
+        result
+    };
     if plain {
+        if trim_aside && p.only_manual_mvfg {
+            return early_aside(presenting, &STEPPED_ASIDE);
+        }
         return aside(p, &STEPPED_ASIDE);
     }
-    let Some(inputs) = inputs else { return aside(p, &NO_INPUTS) };
+    let Some(inputs) = inputs else {
+        if trim_aside && p.only_manual_mvfg {
+            return early_aside(presenting, &NO_INPUTS);
+        }
+        return aside(p, &NO_INPUTS);
+    };
     if generator == Generator::Mvfg && !input_sizes_fit(inputs.render, inputs.vectors_size, inputs.copies.made_for) {
+        if trim_aside && p.only_manual_mvfg {
+            return early_aside(presenting, &NO_INPUTS);
+        }
         return aside(p, &NO_INPUTS);
     }
     let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
@@ -5358,6 +5519,9 @@ pub(crate) fn present(
                  record, axes not of length one and at right angles, or other planes or field of view); such frames \
                  are presented as they are (said once; counted)"
             );
+        }
+        if trim_aside && p.only_manual_mvfg {
+            return early_aside(presenting, &NO_CAMERA);
         }
         return aside(p, &NO_CAMERA);
     };
