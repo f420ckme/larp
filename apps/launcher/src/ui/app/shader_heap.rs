@@ -53,7 +53,9 @@ impl App {
             return;
         }
         if !self.larp_installed() {
-            self.shader_heap = None;
+            if !self.waiting_for_driver() {
+                self.shader_heap = None;
+            }
             return;
         }
         if self.current_shader_heap().is_none() {
@@ -70,12 +72,22 @@ impl App {
         self.current_shader_heap().is_some_and(|look| look.answer.is_none())
     }
 
+    /// The save workers check the executable once this background call has
+    /// ended. Even if the reply is lost, never assume a locked file is ours.
+    pub(super) fn waiting_for_driver(&self) -> bool {
+        self.shader_heap.as_ref().is_some_and(|look| look.answer.is_none())
+            && self.shader_heap_started.elapsed() < shaderheap::LONGEST + std::time::Duration::from_secs(1)
+    }
+
     pub fn read_shader_heap(&mut self) {
         if !self.user.is_real() || self.shader_heap_card().is_none()
-            || !self.larp_installed() || self.shader_heap_pending()
+            || !self.larp_installed() || self.waiting_for_driver()
+            || self.sync.busy() || self.sync.starting() || self.copies.busy()
+            || self.running.is_some() || self.task.is_some()
         {
             return;
         }
+        self.shader_heap_started = std::time::Instant::now();
         self.shader_heap_request = self.shader_heap_request.wrapping_add(1);
         let request = self.shader_heap_request;
         let exe = self.larp_exe();
@@ -88,11 +100,10 @@ impl App {
         });
     }
 
-    /// Takes the answer only for the current executable and outstanding read.
+    /// Finish the outstanding read even if Settings now points elsewhere.
+    /// Only the current executable's answer is shown.
     pub fn shader_heap_read(&mut self, exe: PathBuf, request: u64, answer: Result<ShaderHeap, String>) {
-        if exe == self.larp_exe()
-            && let Some(look) = &mut self.shader_heap
-        {
+        if let Some(look) = &mut self.shader_heap {
             look.finish(&exe, request, answer);
         }
     }

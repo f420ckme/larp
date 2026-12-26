@@ -215,6 +215,8 @@ pub struct App {
     pub window: window::WindowForGame,
     /// What the last "Check game files" found.
     pub checked: Option<verify::Checked>,
+    /// Bounds the wait for nv-profile even if its result never arrives.
+    shader_heap_started: std::time::Instant,
     /// NVIDIA's shader heap, as larp.exe last read it.
     pub shader_heap: Option<shader_heap::Look>,
     shader_heap_request: u64,
@@ -391,6 +393,7 @@ impl App {
             running: None,
             window: Default::default(),
             checked: None,
+            shader_heap_started: std::time::Instant::now(),
             shader_heap: None,
             shader_heap_request: 0,
             console: ConsoleBuffer::default(),

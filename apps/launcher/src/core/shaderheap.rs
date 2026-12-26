@@ -11,7 +11,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// Loading the driver's profiles takes a second or so.
-const LONGEST: Duration = Duration::from_secs(20);
+pub(crate) const LONGEST: Duration = Duration::from_secs(20);
 
 /// The driver's profile that applies to larp.exe.
 #[derive(Clone, Debug, PartialEq, Eq)]
