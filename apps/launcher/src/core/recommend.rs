@@ -38,7 +38,9 @@ pub fn slots(key: &str) -> Vec<Slot> {
         "frame_generation" => [row("LARP_FRAME_GENERATION"), None],
         "stream_budget" => [row("stream_budget"), line(Store::Menu)],
         "card_budget" => [line(Store::Menu), None],
-        "texture_detail" | "global_illumination_quality" => [line(Store::Settings), None],
+        "texture_detail" | "texture_level_bias" | "global_illumination_quality" => {
+            [line(Store::Settings), None]
+        }
         _ => [None, None],
     };
     found.into_iter().flatten().collect()
@@ -175,6 +177,7 @@ pub fn label(key: &str) -> &'static str {
     match (key, slots(key).first()) {
         ("card_budget", _) => "Card memory limit",
         ("texture_detail", _) => "Texture detail",
+        ("texture_level_bias", _) => "Texture sharpness",
         ("global_illumination_quality", _) => "Global illumination",
         (_, Some(Slot::Console)) => "Console",
         (_, Some(Slot::Row(setting))) => setting.label,
@@ -220,6 +223,7 @@ mod tests {
                 "resolution" => "3840x2160",
                 "stream_budget" | "card_budget" => "90000",
                 "global_illumination_quality" => "ultra",
+                "texture_level_bias" => "default",
                 _ => "",
             }
             .to_owned()
@@ -250,7 +254,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(seen.len(), 8, "{seen:?}");
+        assert_eq!(seen.len(), 9, "{seen:?}");
     }
 
     #[test]

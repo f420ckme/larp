@@ -396,6 +396,8 @@
     "recommend.why.stream_default": "در حالت پیش‌فرض، larp سهم حافظهٔ بارگذاری تدریجی را بر اساس کارت تنظیم می‌کند. مقدار بالاتر از سهم کارت، حافظه را پر می‌کند و نرخ فریم به‌شدت افت می‌کند. مقدار خیلی کم به بارگذاری تدریجی بافت‌ها حافظهٔ کافی نمی‌دهد.",
     "recommend.why.tex_1": "کاهش یک سطحی، مصرف حافظهٔ نزدیک‌ترین بافت‌ها را حدود سه‌چهارم کم می‌کند. این کار از پرشدن حافظهٔ کارت ۸ گیگابایتی در بازی طولانی جلوگیری می‌کند.",
     "recommend.why.tex_2": "حافظهٔ کارت‌های ۶ گیگابایتی یا کمتر به‌سرعت پر می‌شود. کاهش دو سطحی کمک می‌کند بافت‌ها در حافظهٔ کارت جا شوند.",
+    "recommend.why.tex_bias_default": "The default resolves to a negative mip bias, which requests sharper, higher-resolution mips and can undo the memory saving from lowering texture detail. Zero lets the low-VRAM detail limit take effect.",
+    "recommend.why.fg_ada_2x": "Every generated picture beyond 2x takes card memory of its own, and an 8 GB card has none to spare. Without an unlocker DLSS also stops at 2x on an RTX 40.",
     "recovery.body": "اجرای قبلی LARP درست پایان نیافت. شاید خراب شده یا به‌زور بسته شده باشد.\n\nبله: اجرای عادی (پیشنهادی).\nخیر: اجرا در حالت امن (فقط همین بار): بدون ماد، بدون تولید فریم، در پنجره.\n\nلغو، Esc یا بستن این پنجره: اجرای عادی.",
     "recovery.title": "LARP: اجرا پس از خرابی",
     "setting.alpha_transmission.about": "چگونگی عبور نور از چیزهای نازک، مانند برگ و پارچه.",

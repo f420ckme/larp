@@ -664,6 +664,8 @@
         "recommend.why.stream_default": "Left alone, larp sizes the stream budget for this card. A budget above its share fills the card and the frame rate collapses; one too low starves texture streaming.",
         "recommend.why.tex_1": "One level down takes about three quarters off the nearest textures' memory, so an 8 GB card does not fill over a long session.",
         "recommend.why.tex_2": "A card with 6 GB or less fills quickly: two levels down keeps the textures in its memory.",
+        "recommend.why.tex_bias_default": "The default resolves to a negative mip bias, which requests sharper, higher-resolution mips and can undo the memory saving from lowering texture detail. Zero lets the low-VRAM detail limit take effect.",
+        "recommend.why.fg_ada_2x": "Every generated picture beyond 2x takes card memory of its own, and an 8 GB card has none to spare. Without an unlocker DLSS also stops at 2x on an RTX 40.",
         "recovery.body": "上次 LARP 執行沒有正常結束，可能是當機了，或被強制關閉。\n\n是：正常啟動（建議）。\n否：以安全模式啟動（僅本次）：不載入模組，不生成影格，視窗執行。\n\n取消、Esc 或關閉此對話方塊：正常啟動。",
         "recovery.title": "LARP：當機後啟動",
         "setting.alpha_transmission.about": "光線穿透樹葉、布料等輕薄物件的效果。",
