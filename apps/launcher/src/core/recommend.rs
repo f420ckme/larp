@@ -173,9 +173,9 @@ pub fn no_settings(advice: &[Advice]) -> &'static str {
 /// The name of a line, as its row or the F10 menu has it.
 pub fn label(key: &str) -> &'static str {
     match (key, slots(key).first()) {
-        ("card_budget", _) => "VRAM limit",
+        ("card_budget", _) => "Card memory limit",
         ("texture_detail", _) => "Texture detail",
-        ("global_illumination_quality", _) => "Global illumination quality",
+        ("global_illumination_quality", _) => "Global illumination",
         (_, Some(Slot::Console)) => "Console",
         (_, Some(Slot::Row(setting))) => setting.label,
         _ => "",
