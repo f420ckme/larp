@@ -24283,13 +24283,40 @@ impl Host {
         after: [u64; 2],
         evicted: &mut RecycledBindBuffers,
     ) {
+        if self.execute_late_unwaited(lists, order, queue, after, evicted) {
+            self.wait_for_fewer_lists();
+        }
+    }
+
+    /// [`Host::execute_late`] for a caller that holds a lock others need to
+    /// go on: whether too many lists are in the air now, for which it calls
+    /// [`Host::wait_for_fewer_lists`] once it has let its locks go.
+    #[must_use]
+    pub(crate) fn execute_late_unwaited(
+        &self,
+        lists: Vec<crate::list::Detached>,
+        order: Vec<usize>,
+        queue: usize,
+        after: [u64; 2],
+        evicted: &mut RecycledBindBuffers,
+    ) -> bool {
         if order.is_empty() {
             crate::list::recycle_into(lists, &order, evicted);
-            return;
+            return false;
         }
-        self.send_late(queue, evicted, |submitted, evicted| {
+        let mut full = false;
+        self.send_late_with(queue, evicted, || full = true, |submitted, evicted| {
             self.execute_late_locked(submitted, evicted, lists, order, queue, after)
         });
+        full
+    }
+
+    /// Waits until fewer lists are in the air than their limit, not until
+    /// there are none. Not under a lock that a submission, a signal or a
+    /// present takes.
+    pub(crate) fn wait_for_fewer_lists(&self) {
+        let _zone = crate::submitzones::enter(crate::submitzones::Place::Most);
+        relay_wait(WHY_MOST, |line| line.lists < LATE_MOST);
     }
 
     /// Keep a split submission atomic. Frame generation may submit again,
@@ -24298,6 +24325,18 @@ impl Host {
         &self,
         queue: usize,
         evicted: &mut RecycledBindBuffers,
+        send: impl FnOnce(&mut LockedSubmission<'_>, &mut RecycledBindBuffers) -> LateSend,
+    ) {
+        self.send_late_with(queue, evicted, || self.wait_for_fewer_lists(), send);
+    }
+
+    /// [`Host::send_late`] with `wait_most` for the wait where too many lists
+    /// are in the air.
+    fn send_late_with(
+        &self,
+        queue: usize,
+        evicted: &mut RecycledBindBuffers,
+        wait_most: impl FnOnce(),
         send: impl FnOnce(&mut LockedSubmission<'_>, &mut RecycledBindBuffers) -> LateSend,
     ) {
         let prep = SubmissionPrep::new(std::time::Instant::now());
@@ -24323,11 +24362,7 @@ impl Host {
         finish_late_send(
             submitted,
             sent,
-            || {
-                let _zone = crate::submitzones::enter(crate::submitzones::Place::Most);
-                // Until there are fewer, not until there are none.
-                relay_wait(WHY_MOST, |line| line.lists < LATE_MOST);
-            },
+            wait_most,
             |n_lists| {
                 if queue == crate::queues::GRAPHICS {
                     crate::dlssfg::graphics_submitted(self, n_lists);
