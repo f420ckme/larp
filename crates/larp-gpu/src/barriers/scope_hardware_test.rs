@@ -1195,6 +1195,13 @@ fn a_pooled_texture_discarded_for_shaders_reads_zero_on_hardware() {
             true,
         ),
         (
+            "volume, unordered only, on a card that takes more for a target",
+            shaped(true, typed, ua),
+            UNORDERED,
+            DISCARD,
+            true,
+        ),
+        (
             "typeless, unordered only",
             shaped(false, typeless, ua),
             UNORDERED,
@@ -1202,6 +1209,9 @@ fn a_pooled_texture_discarded_for_shaders_reads_zero_on_hardware() {
             true,
         ),
     ] {
+        // (Made without the flag there, and given its zeros by copies.)
+        let grown = what.ends_with("for a target");
+        resource::TEST_ALLOCATION.set(grown.then_some(resource::twice_for_a_target as _));
         // The title's pool is placed anew, and its members made, before one is used.
         place_pool(base, 2);
         let [first, second] = TitleTexture::in_pool([(base, &filler), (base + HALF, &desc)]);
@@ -1209,6 +1219,10 @@ fn a_pooled_texture_discarded_for_shaders_reads_zero_on_hardware() {
             first.1.pooled() && second.1.pooled(),
             "placed in the pool's heap"
         );
+        if grown {
+            // SAFETY: a plain query on a live resource.
+            assert_eq!(unsafe { second.1.texture.GetDesc() }.Flags, ua, "{what}");
+        }
 
         let mut list = host.new_list().unwrap();
         list.mark_title();

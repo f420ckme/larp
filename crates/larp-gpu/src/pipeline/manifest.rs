@@ -312,6 +312,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_ALIAS_SHARE",
     // One barrier ahead of a pooled texture's first use (`poolheap::first_use`).
     "LARP_ALIAS_INIT",
+    // Only which flag a pooled volume is made with.
+    "LARP_LEAN_POOL_VOLUMES",
     // Which barriers wait where the pool's members share memory (`barriers`).
     "LARP_ALIAS_WAITS",
     // How long a list's draws keep the buffers they found by address (`descriptor::stage`).

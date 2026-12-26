@@ -5222,7 +5222,8 @@ pub(crate) fn zeroed_by_clear(target: bool, format: u32, samples: u32) -> bool {
 /// host can render to the format.
 ///
 /// A 3D texture qualifies: [`clear_range`] clears it through a view of all
-/// its depth slices, one mip at a time.
+/// its depth slices, one mip at a time. It goes without the flag on a card
+/// that takes more memory for it (`crate::resource::by_size`).
 fn clearable_with(flags: u32, format: u32, samples: u32, renders: impl Fn(u32) -> bool) -> bool {
     const TARGET: u32 = 1;
     const DEPTH: u32 = 2;
