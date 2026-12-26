@@ -7381,6 +7381,43 @@ pub fn set_host_rdna2(on: bool) {
     HOST_IS_RDNA2.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+static HOST_IS_WINDOWS_RDNA3: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator whether the host GPU is an RX 7000 card or a chip of that generation
+/// inside a processor (RDNA 3), on AMD's Windows driver, for the one default that follows it:
+/// [`folds_count_test`].
+pub fn set_host_windows_rdna3(on: bool) {
+    HOST_IS_WINDOWS_RDNA3.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The compute program that skins people and animals for ray tracing, whose second count test
+/// AMD's compiler for RDNA 3 answers the wrong way (`bitcode::opt::count_test`).
+pub(super) const SKINNING: u64 = 0xdd24_ff46_af3a_e6ee;
+
+/// Whether the count test [`SKINNING`] makes twice is decided here, not by the driver
+/// (`LARP_FOLD_COUNT_TEST`; unset: where [`set_host_windows_rdna3`] said so). Part of the
+/// translation cache's key.
+pub fn folds_count_test() -> bool {
+    #[cfg(test)]
+    if let Some(on) = FOLDS_COUNT_TEST_FOR_TEST.get() {
+        return on;
+    }
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    ASKED
+        .get_or_init(|| larp_core::switch::asked("LARP_FOLD_COUNT_TEST"))
+        .unwrap_or_else(|| HOST_IS_WINDOWS_RDNA3.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// [`folds_count_test`], for the program being emitted on this thread.
+pub(super) fn folds_count_test_here() -> bool {
+    super::by_hash::current_hash() == SKINNING && folds_count_test()
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static FOLDS_COUNT_TEST_FOR_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// The two compute programs that read another lane's descriptor on RX 6000 cards: projected
 /// decals (first cutscene, damage to the character or a car) and indirect lighting. A scalar
 /// joined behind a branch of single lanes holds the slot in some lanes and 0 in the others,

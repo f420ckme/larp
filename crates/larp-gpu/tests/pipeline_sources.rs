@@ -593,6 +593,7 @@ fn translator_setters_are_all_hashed_in_translation_settings() {
         ("set_host_nvidia", "host_nvidia"),
         ("set_host_amd", "bvh_fences_enabled"),
         ("set_host_rdna2", "heap_nonuniform_key"),
+        ("set_host_windows_rdna3", "folds_count_test"),
         ("set_single_return", "single_return"),
         ("set_ps_keep_waterfall_default", "ps_keep_waterfall_enabled"),
         ("set_emulate_barycentrics", "barycentrics_emulated"),

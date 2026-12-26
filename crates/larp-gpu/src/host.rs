@@ -8310,11 +8310,13 @@ fn create() -> windows::core::Result<Host> {
         }
         larp_shader::emit::set_host_amd(is_amd);
         larp_shader::emit::set_host_rdna2(is_amd && desc.is_some_and(|d| takes_rdna2_repairs(d.DeviceId)));
+        larp_shader::emit::set_host_windows_rdna3(is_amd && is_windows_rdna3());
         if is_amd {
             tracing::info!(
                 bvh_fences = larp_shader::emit::bvh_fences_enabled(),
                 heap_first_lane = larp_shader::emit::heap_first_lane_enabled(),
                 heap_nonuniform = larp_shader::emit::heap_nonuniform_key(),
+                folds_count_test = larp_shader::emit::folds_count_test(),
                 committed_guard = larp_shader::emit::intel_forms() & larp_shader::emit::INTEL_COMMITTED_GUARD != 0,
                 "host device: AMD GPU; the shader translator's AMD workarounds apply as listed"
             );

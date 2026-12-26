@@ -104,6 +104,9 @@ struct SettingsKeyInputs<'a> {
     /// The programs whose heap indices are all marked non-uniform (`LARP_HEAP_NONUNIFORM`): the
     /// default follows the card.
     heap_nonuniform_key: Option<&'a str>,
+    /// Whether the ray tracing skinning program's second count test is decided in the
+    /// translation (`LARP_FOLD_COUNT_TEST`): the default follows the card.
+    folds_count_test: bool,
     /// The pixel programs whose killed lanes run on to the export (`LARP_KILLS_GO_ON`).
     kills_go_on: Option<&'a str>,
     host_float_bits: u32,
@@ -260,6 +263,9 @@ fn hash_settings(hash: &mut blake3::Hasher, settings: &SettingsKeyInputs<'_>) {
     if let Some(key) = settings.heap_nonuniform_key {
         hash_tagged(hash, b"opt", b"heap_nonuniform", key.as_bytes());
     }
+    if settings.folds_count_test {
+        hash_tagged(hash, b"opt", b"folds_count_test", b"1");
+    }
     if let Some(key) = settings.kills_go_on {
         hash_tagged(hash, b"opt", b"kills_go_on", key.as_bytes());
     }
@@ -381,6 +387,7 @@ fn with_current_settings<R>(f: impl FnOnce(&SettingsKeyInputs<'_>) -> R) -> R {
         single_return: larp_shader::emit::single_return(),
         no_live_quads: quads.as_deref(),
         heap_nonuniform_key: heap_nonuniform.as_deref(),
+        folds_count_test: larp_shader::emit::folds_count_test(),
         kills_go_on: kills.as_deref(),
         loop_limit,
         view_heap_limit: larp_shader::emit::view_heap_limit(),

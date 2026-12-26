@@ -113,6 +113,7 @@ fn base_settings() -> SettingsKeyInputs<'static> {
         single_return: false,
         no_live_quads: None,
         heap_nonuniform_key: None,
+        folds_count_test: false,
         kills_go_on: None,
         host_float_bits: 0,
         host_nvidia: true,
@@ -1775,6 +1776,7 @@ fn resolved_host_settings_change_both_keys() {
     check(SettingsKeyInputs { w32_barrier_opt: true, ..base.settings });
     check(SettingsKeyInputs { no_live_quads: Some("all"), ..base.settings });
     check(SettingsKeyInputs { heap_nonuniform_key: Some("3e28ebd6128bd351"), ..base.settings });
+    check(SettingsKeyInputs { folds_count_test: true, ..base.settings });
     check(SettingsKeyInputs { barycentrics_emulated: true, ..base.settings });
     check(SettingsKeyInputs { host_is_intel: true, ..base.settings });
     check(SettingsKeyInputs { legacy_mul_one_compare: true, ..base.settings });
