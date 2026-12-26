@@ -686,6 +686,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_UPLOAD_AHEAD",
     // Pressure trimming only changes how long unused card buffers are kept.
     "LARP_BIND_SPARE_TRIM",
+    "LARP_RT_LIVE_IDLE_TRIM",
     // The title's cache write-back loop left out while its graphics heap is
     // fed (`apps/larp` `heap_events`): CPU code only.
     "LARP_SKIP_WRITEBACK",
@@ -2402,6 +2403,8 @@ mod tests {
         assert!(!affects_blobs(OsStr::new("LARP_OVERLAY_CARD_IDLE_TRIM")));
         assert!(affects_blobs(OsStr::new("LARP_OVERLAY_CARD_IDLE_TRIM_EXTRA")));
         assert!(!affects_blobs(OsStr::new("LARP_FRAME_WAITABLE_TIMER")));
+        assert!(!affects_blobs(OsStr::new("LARP_RT_LIVE_IDLE_TRIM")));
+        assert!(affects_blobs(OsStr::new("LARP_RT_LIVE_IDLE_TRIM_EXTRA")));
         assert!(RUNTIME_ONLY.contains(&"LARP_DIAG_CHECKS"));
         assert!(!affects_blobs(OsStr::new("LARP_MIP_REUSE_FOOTPRINTS")));
         assert!(RUNTIME_ONLY.contains(&"LARP_MIP_AHEAD_PRESSURE"));

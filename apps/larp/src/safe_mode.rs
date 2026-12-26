@@ -989,6 +989,12 @@ pub fn plan(safe: bool, strict: bool, cache_dir: &Path, given: Given) -> Plan {
             value: "0".to_owned(),
             why: "keep the ordinary spare-pool retention policy",
         },
+        // It only saves card memory, so it is off while recovering.
+        Override {
+            var: "LARP_RT_LIVE_IDLE_TRIM",
+            value: "0".to_owned(),
+            why: "keep the ordinary ray tracing BLAS snapshot cache policy",
+        },
         Override {
             var: "LARP_OVERLAY_CARD_IDLE_TRIM",
             value: "0".to_owned(),
@@ -1443,6 +1449,18 @@ mod tests {
         assert_eq!(value(&plan, "LARP_BIND_SPARE_TRIM"), Some("0"));
         assert_eq!(value(&plan, "LARP_NO_MODS"), Some("1"));
         assert_eq!(value(&plan, "LARP_UPSCALER"), Some("off"));
+    }
+
+    #[test]
+    fn safe_recovery_disables_experimental_rt_live_idle_trim() {
+        for (safe, strict) in [(true, false), (true, true), (false, true)] {
+            let p = plan(safe, strict, &cache(), Given::default());
+            for p in [p.clone(), p.clone().from_previous_crash(false), p.from_previous_crash(true)] {
+                assert_eq!(value(&p, "LARP_RT_LIVE_IDLE_TRIM"), Some("0"));
+                assert_eq!(p.overrides.iter().filter(|o| o.var == "LARP_RT_LIVE_IDLE_TRIM").count(), 1);
+            }
+        }
+        assert_eq!(value(&plan(false, false, &cache(), Given::default()), "LARP_RT_LIVE_IDLE_TRIM"), None);
     }
 
     #[test]

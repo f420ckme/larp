@@ -3146,6 +3146,7 @@ fn sweep() {
     crate::stabilise::reclaim_idle();
     crate::rr::reclaim_idle_guides();
     trim_card_work(now);
+    crate::rt::reclaim_idle_live(now);
     if bind_spare_trim_enabled() {
         trim_bind_spares(now);
     }
