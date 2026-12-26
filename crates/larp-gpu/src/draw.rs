@@ -9784,6 +9784,10 @@ impl State {
             return;
         }
         let ran = if prepared == Prepare::Ready {
+            let alone = crate::mesh_rest::alone(|| crate::pipeline::host_pipeline(self.pipeline as This));
+            if alone {
+                crate::mesh_rest::barrier(&list.list);
+            }
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("mesh {x}"), false));
             #[cfg(not(feature = "diagnostics"))]
@@ -9797,6 +9801,9 @@ impl State {
             // SAFETY: an open list7 (inherits ID3D12GraphicsCommandList6) with everything set.
             unsafe { list.list7.DispatchMesh(x, 1, 1) };
             crate::barriers::mark_dirty(list, crate::barriers::DIRTY_DRAW);
+            if alone {
+                crate::mesh_rest::barrier(&list.list);
+            }
             if crate::mesh_rest::fenced() || crate::mesh_rest::rest_direct() {
                 list.leave_mesh();
             }
@@ -16833,6 +16840,53 @@ mod picks_tests {
 
         println!(
             "bench_published_spans_vs_rebuild (80k slots, 6.4k copies, {PASSES} passes): naive_spans={naive_spans_us:.2} us/pass, cached_spans={cached_spans_us:.2} us/pass, take_put_1k={take_put_us:.2} us/pass, update_noop_1k={update_noop_us:.2} us/pass"
+        );
+    }
+}
+
+#[cfg(test)]
+mod mesh_fence_tests {
+    use super::{State, This};
+    use crate::host::pix_test_support::{MockListPixOp, mock_host_list};
+
+    const NAMED: &str = "00000000000f3a11";
+    const OTHER: &str = "00000000000f3a12";
+
+    /// What a direct mesh draw of a pipeline of the program `hash` leaves on a list, in order.
+    fn recorded(hash: &str) -> Vec<MockListPixOp> {
+        let pipeline = crate::pipeline::test_ready_mesh_pipeline(hash);
+        let (list, log) = mock_host_list();
+        let mut state = State::default();
+        state.set_pipeline(std::ptr::from_ref(&*pipeline) as This);
+        state.dispatch_mesh(&list, 3);
+        log.assert_no_failures();
+        let ops = log.ops.lock().unwrap_or_else(|e| e.into_inner());
+        ops.iter()
+            .filter(|op| {
+                matches!(op, MockListPixOp::UavBarrier(_) | MockListPixOp::SetMarker(_) | MockListPixOp::DispatchMesh(_))
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// The barriers go around the draw and its marker: the report of a hang takes the command
+    /// right before a draw for its marker (`crate::host`'s `in_flight`).
+    #[test]
+    fn a_named_programs_mesh_draw_is_alone_between_two_barriers() {
+        crate::host::alone_in_process::alone(
+            module_path!(),
+            "a_named_programs_mesh_draw_is_alone_between_two_barriers",
+            &[("LARP_MESH_FENCE", NAMED), ("LARP_MESH_REST", "off"), ("LARP_D3D12_DRED", "1")],
+            || {
+                use MockListPixOp::{DispatchMesh, SetMarker, UavBarrier};
+                let named = recorded(NAMED);
+                assert!(
+                    matches!(&named[..], [UavBarrier(0), SetMarker(_), DispatchMesh([3, 1, 1]), UavBarrier(0)]),
+                    "{named:?}"
+                );
+                let other = recorded(OTHER);
+                assert!(matches!(&other[..], [SetMarker(_), DispatchMesh([3, 1, 1])]), "{other:?}");
+            },
         );
     }
 }

@@ -5914,8 +5914,9 @@ fn say_drained() {
 /// `LARP_AMD_GLASS_PREPASS=1`; `0` skips it on any card.
 const AMD_GLASS_PREPASS: &str = "cad3ecfdcdcf2a7d";
 
-/// Parses `LARP_LEAVE_OUT` hashes (with an optional `0x` prefix) and invalid entries.
-fn parse_leave_out(value: Option<&str>) -> (Vec<String>, Vec<String>) {
+/// The program hashes of a comma-separated list (`LARP_LEAVE_OUT`, `LARP_MESH_FENCE`), with an
+/// optional `0x` prefix, and its invalid entries.
+pub(crate) fn parse_program_hashes(value: Option<&str>) -> (Vec<String>, Vec<String>) {
     let mut hashes = Vec::new();
     let mut invalid = Vec::new();
     for raw in value.unwrap_or_default().split(',') {
@@ -5944,7 +5945,7 @@ fn leave_out() -> &'static [String] {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
     HASHES.get_or_init(|| {
         let value = std::env::var("LARP_LEAVE_OUT").ok();
-        let (hashes, invalid) = parse_leave_out(value.as_deref());
+        let (hashes, invalid) = parse_program_hashes(value.as_deref());
         if !invalid.is_empty() {
             tracing::warn!(
                 invalid = ?invalid,
@@ -12065,11 +12066,11 @@ mod guard_and_glass_tests {
 
 #[cfg(test)]
 mod leave_out_tests {
-    use super::parse_leave_out;
+    use super::parse_program_hashes;
 
     #[test]
     fn parses_prefixed_and_unprefixed_hashes_case_insensitively() {
-        let (hashes, invalid) = parse_leave_out(Some(
+        let (hashes, invalid) = parse_program_hashes(Some(
             " 0xC10E7D95D8266D2A, 0X43FC2AF1F70920F1, c10e7d95d8266d2a, ",
         ));
         assert_eq!(hashes, [
@@ -12081,10 +12082,10 @@ mod leave_out_tests {
 
     #[test]
     fn reports_non_hash_tokens_and_ignores_empty_entries() {
-        let (hashes, invalid) = parse_leave_out(Some(" , all,not-a-hash,0x,1234, "));
+        let (hashes, invalid) = parse_program_hashes(Some(" , all,not-a-hash,0x,1234, "));
         assert!(hashes.is_empty());
         assert_eq!(invalid, ["all", "not-a-hash", "0x", "1234"]);
-        assert_eq!(parse_leave_out(None), (Vec::new(), Vec::new()));
-        assert_eq!(parse_leave_out(Some(" , ")), (Vec::new(), Vec::new()));
+        assert_eq!(parse_program_hashes(None), (Vec::new(), Vec::new()));
+        assert_eq!(parse_program_hashes(Some(" , ")), (Vec::new(), Vec::new()));
     }
 }

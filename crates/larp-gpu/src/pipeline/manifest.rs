@@ -233,6 +233,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_FAST_BIND_DIRTY",
     // Only which submissions of the two host queues wait for each other.
     "LARP_NARROW_RT_ORDER",
+    // Only barriers between draws.
+    "LARP_MESH_FENCE",
     // What the title is told of a pack entry without a type (`larp_loader::entry_type`).
     "LARP_ENTRY_TYPE_GUARD",
     "LARP_DSTORAGE_CACHE_ZLIB",
@@ -2463,6 +2465,7 @@ mod tests {
         assert!(!affects_blobs(OsStr::new("LARP_FAST_BIND_DIRTY")));
         assert!(RUNTIME_ONLY.contains(&"LARP_NARROW_RT_ORDER"));
         assert!(!affects_blobs(OsStr::new("LARP_NARROW_RT_ORDER")));
+        assert!(!affects_blobs(OsStr::new("LARP_MESH_FENCE")));
         let inputs = larp_shader::SWITCHES.iter().copied().chain(["LARP_SHADER_REPLACE", "LARP_PIPELINE_BLOBS"]);
         for input in inputs {
             assert!(affects_blobs(OsStr::new(input)), "{input} is left out of the identity");

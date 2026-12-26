@@ -39521,7 +39521,9 @@ fn fault_in(va: u64, (start, bytes): (u64, u64)) -> String {
 /// command `done`: those between the barriers around it (work between
 /// barriers overlaps on the GPU), by kind, and what the markers just
 /// before them say (`HostList::note_op`, `HostList::note_program`: with
-/// device-removed data on).
+/// device-removed data on). Up to twelve from there on one by one; where
+/// that is not all of them, all counted by program behind it, as the card
+/// may as well hang in one long before the stop.
 fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], done: usize) -> String {
     // `ResourceBarrier` records the legacy op and `Barrier` (enhanced
     // barriers, which carry the title's own barriers) the newer one.
@@ -39534,24 +39536,57 @@ fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], do
         .position(barrier)
         .map_or(history.len(), |b| (done + b).max(done + 1));
     let mut text = format!(", commands {from}..{to} between its barriers:");
-    let mut shown = 0;
+    let (mut shown, mut all) = (0, 0);
+    // In the order first met.
+    let mut programs: Vec<(String, u32)> = Vec::new();
     // From just before the command the GPU had not finished: the first
     // twelve after the barrier named draws long done when a list of 79
     // mesh draws stopped at its 45th.
-    for i in from.max(done.saturating_sub(4))..to {
+    let first = from.max(done.saturating_sub(4));
+    for i in from..to {
         let op = history[i];
-        if op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER || shown == 12 {
+        if op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER {
             continue;
         }
-        shown += 1;
+        all += 1;
         let marker = i
             .checked_sub(1)
             .filter(|&m| history[m] == D3D12_AUTO_BREADCRUMB_OP_SETMARKER)
             .and_then(|m| markers.iter().find(|(at, _)| *at as usize == m))
-            .map_or("no marker", |(_, s)| s.as_str());
-        text.push_str(&format!("; command {i} (op {}): {marker}", op.0));
+            .map(|(_, s)| s.as_str());
+        let program = marker.map_or_else(|| "no marker".to_owned(), program_of);
+        match programs.iter_mut().find(|(p, _)| *p == program) {
+            Some((_, count)) => *count += 1,
+            None => programs.push((program, 1)),
+        }
+        if i < first || shown == 12 {
+            continue;
+        }
+        shown += 1;
+        text.push_str(&format!("; command {i} (op {}): {}", op.0, marker.unwrap_or("no marker")));
+    }
+    if all > shown {
+        const PROGRAMS: usize = 24;
+        programs.sort_by_key(|&(_, count)| std::cmp::Reverse(count));
+        let more = programs.len().saturating_sub(PROGRAMS);
+        let counted: Vec<String> = programs.iter().take(PROGRAMS).map(|(p, count)| format!("{count} {p}")).collect();
+        text.push_str(&format!("; all {all} by program: {}", counted.join(", ")));
+        if more > 0 {
+            text.push_str(&format!(" and {more} programs more"));
+        }
     }
     text
+}
+
+/// What of a marker's text is the same for every command of one program: its first word (the
+/// kind of command) and the pipeline's name in brackets. A diagnostics build's texts go on
+/// with what that one command reads and draws into.
+fn program_of(marker: &str) -> String {
+    let kind = marker.split(' ').next().unwrap_or(marker);
+    match marker.split_once('[').and_then(|(_, rest)| rest.split_once(']')) {
+        Some((name, _)) => format!("{kind} [{name}]"),
+        None => kind.to_owned(),
+    }
 }
 
 #[cfg(test)]
@@ -39562,6 +39597,7 @@ mod in_flight_tests {
         D3D12_AUTO_BREADCRUMB_OP_DISPATCH as DISPATCH,
         D3D12_AUTO_BREADCRUMB_OP_DRAWINSTANCED as DRAW,
         D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER as LEGACY,
+        D3D12_AUTO_BREADCRUMB_OP_SETMARKER as MARKER,
     };
 
     /// The `from..to` window the report names, e.g. `"3..6"`.
@@ -39587,6 +39623,51 @@ mod in_flight_tests {
 
     fn report(history: &[D3D12_AUTO_BREADCRUMB_OP], done: usize) -> String {
         in_flight(history, &[], done)
+    }
+
+    /// A stop late in a long run of draws names the draws around it, and counts those far
+    /// ahead of it as well: any of them may be the one the card hangs in.
+    #[test]
+    fn a_long_run_is_counted_by_program_from_its_barrier_on() {
+        // Another pass, a barrier, then 20 draws with their markers, a draw without one, and a
+        // barrier with a draw behind it.
+        let mut history = vec![DRAW, ENHANCED];
+        let mut markers = Vec::new();
+        for i in 0..20 {
+            markers.push((history.len() as u32, match i {
+                0 => "mesh 5 [mesh early, pixel glass] targets [1920x1080]".to_owned(),
+                n if n % 2 == 1 => format!("mesh {n} [mesh window, pixel glass]"),
+                _ => "draw [vertex quad, pixel plain]".to_owned(),
+            }));
+            history.extend([MARKER, DRAW]);
+        }
+        history.extend([DRAW, ENHANCED, DRAW]);
+        let text = in_flight(&history, &markers, 35);
+        assert_eq!(window(&text), "2..43", "{text}");
+        assert_eq!(listed(&text), [31, 33, 35, 37, 39, 41, 42], "{text}");
+        assert!(
+            text.ends_with(
+                "; all 21 by program: 10 mesh [mesh window, pixel glass], 9 draw [vertex quad, pixel plain], \
+                 1 mesh [mesh early, pixel glass], 1 no marker"
+            ),
+            "{text}"
+        );
+        // Nothing to add where each was named.
+        let text = in_flight(&history[32..], &[], 3);
+        assert!(!text.contains("by program"), "{text}");
+    }
+
+    #[test]
+    fn a_run_of_many_programs_says_how_many_it_leaves_out() {
+        let mut history = Vec::new();
+        let mut markers = Vec::new();
+        for i in 0..30 {
+            markers.push((history.len() as u32, format!("draw [vertex {i}]")));
+            history.extend([MARKER, DRAW]);
+        }
+        let text = in_flight(&history, &markers, 40);
+        assert!(text.contains("; all 30 by program: 1 draw [vertex 0], 1 draw [vertex 1],"), "{text}");
+        assert!(text.ends_with(", 1 draw [vertex 23] and 6 programs more"), "{text}");
     }
 
     #[test]
@@ -42266,6 +42347,7 @@ pub(crate) mod pix_test_support {
         Transition(usize, i32, i32),
         Draw([u32; 4]),
         Dispatch([u32; 3]),
+        DispatchMesh([u32; 3]),
         /// The most commands, the arguments' buffer and offset, and whether there is a count buffer.
         ExecuteIndirect(u32, usize, u64, bool),
         CopyTexture,
@@ -42586,6 +42668,8 @@ pub(crate) mod pix_test_support {
             mock_draw_indexed_instanced as *const ();
         t[offset_of!(ID3D12GraphicsCommandList_Vtbl, Dispatch) / size_of::<*const ()>()] =
             mock_dispatch as *const ();
+        t[offset_of!(ID3D12GraphicsCommandList6_Vtbl, DispatchMesh) / size_of::<*const ()>()] =
+            mock_dispatch_mesh as *const ();
         t[offset_of!(ID3D12GraphicsCommandList_Vtbl, CopyTextureRegion) / size_of::<*const ()>()] =
             mock_copy_texture_region as *const ();
         t[offset_of!(ID3D12GraphicsCommandList_Vtbl, ExecuteIndirect) / size_of::<*const ()>()] =
@@ -42753,6 +42837,15 @@ pub(crate) mod pix_test_support {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(MockListPixOp::Dispatch([x, y, z]));
+    }
+
+    unsafe extern "system" fn mock_dispatch_mesh(this: *mut c_void, x: u32, y: u32, z: u32) {
+        // SAFETY: `this` is a live `MockD3D12List` allocated by `mock_host_list`.
+        let obj = unsafe { &*this.cast::<MockD3D12List>() };
+        obj.ops
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(MockListPixOp::DispatchMesh([x, y, z]));
     }
 
     unsafe extern "system" fn mock_execute_indirect(
