@@ -376,7 +376,7 @@ fn trace_shadow_rays_combines_both_wave32_halves_via_lds() {
         .expect("start of second 32-lane LDS combine block");
     assert_eq!(
         lines.get(lane0_start - 1).copied(),
-        Some("GroupMemoryBarrierWithGroupSync();"),
+        Some("AllMemoryBarrierWithGroupSync();"),
         "group barrier must precede the lane-0 branch"
     );
     let combine2_end = lane0_start - 1;

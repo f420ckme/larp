@@ -3613,6 +3613,99 @@ pub(super) mod gpu {
         assert_eq!(lowering_of(0x1c4b3c0547e3e6fb), Lowering::default());
     }
 
+    /// A thread group that closes a batch as the programs of `by_hash::FENCED_MEETINGS` do: every
+    /// lane reads a count from a buffer, then one lane replaces it. On a host of 32-lane waves the
+    /// group of a listed program meets between the two, once.
+    #[test]
+    fn a_closing_group_has_read_a_count_when_one_lane_replaces_it() {
+        use super::super::by_hash::{Lowering, enter_lowering};
+        use super::super::shader::LISTING;
+
+        if larp_core::agility::tests_lack_shader_model_6_6() {
+            return;
+        }
+        let _lock = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        const COUNT: u16 = 260;
+        let offen = |mut words: [u32; 2]| {
+            words[0] |= 1 << 12;
+            words
+        };
+        // lane 0 replaces the count, by 7 and the number the wave took from its first lane
+        let mut replace = vec![v_cmp_eq_v0(0), s_and_saveexec_vcc64(24), s_cbranch_execz(4)];
+        replace.extend([vop1(0x001, 14, 135), 0x25 << 25 | 12 << 17 | 14 << 9 | 22]); // v12 = s22 + 7
+        replace.extend(mubuf(0x1C, 12, 0, 8, false, COUNT));
+        replace.push(s_or_exec64(24));
+        let mut closes: Vec<u32> = mubuf(0x0C, 10, 0, 8, false, COUNT).to_vec();
+        closes.extend([0xBF8C_0000, 0x4A14_1481]); // s_waitcnt; v_add_nc_u32 v10, 1, v10
+        closes.extend(offen(mubuf(0x1C, 10, 6, 8, false, 4)));
+        closes.push(vop1(0x002, 22, vgpr(10))); // v_readfirstlane_b32 s22, v10
+        closes.extend(replace);
+        let mut body = vec![vop1(0x001, 5, 129), vop1(0x001, 7, 128), 0x340C_0082]; // v6 = 4 * v0
+        body.extend([0xD834_0000, 0x0000_0507, 0xD8D8_0000, 0x0900_0007]); // group memory [0] = 1; v9 = it
+        body.extend([0xBF8C_C07F, 0x7C00_0000 | 0xC2 << 17 | 9 << 9 | 129]); // v_cmp_eq_u32 vcc, 1, v9
+        body.extend([s_and_saveexec_vcc64(20), s_cbranch_execz(closes.len() as u32)]);
+        body.extend(closes);
+        body.push(s_or_exec64(20));
+        let was = lower::TEST_HOST_WAVE32.replace(Some(true));
+        let [plain, listed] = [false, true].map(|listed| {
+            let _in = enter_lowering(Lowering { fenced_meetings: listed, ..Lowering::default() });
+            let io = test_cs_io([64, 1, 1]);
+            let shader = build_cs_full(&body, false, io, true, false, None, 256, (|_| {}, |_| {}));
+            let waits = LISTING.with(|l| {
+                let modes = |mode: &str| l.borrow().matches(&format!("[Int(80), Int({mode})")).count();
+                modes("9") + modes("11")
+            });
+            (shader, waits)
+        });
+        lower::TEST_HOST_WAVE32.set(was);
+        assert_eq!(listed.1, plain.1 + 1, "one meeting more than the group memory's");
+        for (adapter, host) in wave_hosts(32) {
+            let got = run_words(&host, &listed.0, [0; 4], 66).expect(&adapter);
+            assert_eq!(got[1..65], [1; 64], "{adapter}");
+            assert_eq!(got[65], 8, "{adapter}");
+        }
+    }
+
+    /// Two steps of a console wave with nothing but its wait for stores between them: each lane
+    /// stores a word, then reads the one that the lane 32 further stored. As two host waves the
+    /// halves meet at the wait.
+    #[test]
+    fn a_lane_reads_what_the_other_half_of_its_wave_stored_before_the_wait() {
+        use super::super::lower::store_waits::TEST_STORE_WAITS;
+        use super::super::shader::LISTING;
+
+        if larp_core::agility::tests_lack_shader_model_6_6() {
+            return;
+        }
+        let _lock = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let offen = |mut words: [u32; 2]| {
+            words[0] |= 1 << 12;
+            words
+        };
+        let mut body = vec![0x340C_0082, 0x4A0A_0081]; // v6 = 4 * v0; v5 = v0 + 1
+        body.extend(offen(mubuf(0x1C, 5, 6, 8, false, 4)));
+        body.push(0xBBFD_0000); // s_waitcnt_vscnt null, 0
+        body.extend([0x3A0E_00A0, 0x340E_0E82]); // v7 = 4 * (v0 ^ 32)
+        body.extend(offen(mubuf(0x0C, 8, 7, 8, false, 4)));
+        body.push(0xBF8C_0000); // s_waitcnt
+        body.extend(offen(mubuf(0x1C, 8, 6, 8, false, 260)));
+        let was = lower::TEST_HOST_WAVE32.replace(Some(true));
+        let [kept, left_out] = [true, false].map(|on| {
+            crate::scope::with_cell(&TEST_STORE_WAITS, Some(on), || {
+                let io = test_cs_io([64, 1, 1]);
+                let shader = build_cs_full(&body, false, io, true, false, None, 0, (|_| {}, |_| {}));
+                (shader, LISTING.with(|l| l.borrow().matches("[Int(80), Int(11)").count()))
+            })
+        });
+        lower::TEST_HOST_WAVE32.set(was);
+        assert_eq!((kept.1, left_out.1), (1, 0));
+        let want: Vec<u32> = (0..64).map(|n| (n ^ 32) + 1).collect();
+        for (adapter, host) in wave_hosts(32) {
+            let got = run_words(&host, &kept.0, [0; 4], 129).expect(&adapter);
+            assert_eq!(got[65..], want, "{adapter}");
+        }
+    }
+
     /// A loop each lane leaves on its own whose test counts the lanes still going around below
     /// each lane (`v_mbcnt` of `exec`). The lowest of them leaves each round, so console lanes
     /// 0..31 are gone after 32 rounds and lanes 32..63 go around 32 more.

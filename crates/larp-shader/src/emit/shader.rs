@@ -1108,6 +1108,13 @@ impl Shader {
         if super::legacy_mul_one_compare() {
             self.join_zero_tests();
         }
+        if super::by_hash::current_lowering().fenced_meetings
+            && let (Some(threads), Some(lanes)) = (self.host_threads(), self.wave_size)
+            && lanes < 64
+            && threads.iter().product::<u32>() > lanes
+        {
+            self.m.meet_before_the_closing_count();
+        }
         #[cfg(test)]
         LISTING.with(|l| l.replace(self.m.listing()));
         let pixel = self.program_kind().1 == 0;

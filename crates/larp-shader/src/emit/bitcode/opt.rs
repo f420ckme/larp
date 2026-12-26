@@ -62,6 +62,7 @@
 
 use std::hash::{Hash, Hasher};
 
+mod closing_count;
 #[path = "d2.rs"]
 mod d2;
 mod count_test;

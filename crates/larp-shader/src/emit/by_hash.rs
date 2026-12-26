@@ -225,6 +225,10 @@ pub fn code_key(bytes: &[u8]) -> u64 {
 /// [`LAMP_CONTACT`] or [`HEAT_HAZE`] (on either wave width, whether the switches are off or not).
 pub fn has_code_rule(code: Option<CodeKey>) -> bool {
     let Some((len, fnv)) = code else { return false };
+    // (its code stays, but the digest of its key is not the empty one)
+    if LAMP_SHADOW_FENCE.contains(&(len as usize, fnv)) {
+        return true;
+    }
     CODE.iter()
         .chain(REFLECTION_CACHE)
         .chain(SHADOW_ATLAS)
@@ -527,10 +531,34 @@ const CUBE_ARRAYS: &[(u64, usize)] = include!("by_hash/cube_arrays.rs");
 /// what reading the texel before them breaks.
 const ROUNDED_POINT_SAMPLES: &[u64] = include!("by_hash/rounded_point_samples.rs");
 
+/// (code length, [`code_key`]): programs whose accesses to group memory are each behind a fence
+/// of it (`lower::Fixed::lds_fence`) on every card, as `lower::lds_wave_fence_on` has it for all
+/// programs on some. One lane hands the others a value there with no `s_barrier`, which the
+/// lanes of a console wave, run in step, do not need; a host's compiler may take the read first.
+/// Which programs: with the entries.
+const LAMP_SHADOW_FENCE: &[(usize, u64)] = include!("by_hash/lamp_shadow_fence.rs");
+
+/// Whether the program of `code` (its GFX10 code as stored) is one of [`LAMP_SHADOW_FENCE`].
+pub(super) fn fences_group_memory(code: &[u8]) -> bool {
+    #[cfg(test)]
+    if TEST_FENCES_GROUP_MEMORY.get() {
+        return true;
+    }
+    LAMP_SHADOW_FENCE.iter().any(|&(len, _)| len == code.len())
+        && LAMP_SHADOW_FENCE.contains(&(code.len(), code_key(code)))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`fences_group_memory`] of any program.
+    pub(super) static TEST_FENCES_GROUP_MEMORY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Programs whose LDS meetings (`lower::lds_meetings`: a console wave run as two host waves) also
 /// fence the writes to buffers (`Lower::meeting_mode`). They pass a value through LDS that says
 /// what may be read from buffers other threads wrote before it; the console orders the two with
-/// waits that have no host form of their own. Which programs: with the entries.
+/// waits that have no host form of their own. They also get one meeting more, before the counts
+/// of a batch are replaced (`bitcode::opt::closing_count`). Which programs: with the entries.
 const FENCED_MEETINGS: &[u64] = include!("by_hash/fenced_meetings.rs");
 
 /// A limit a program keeps by one compare (true: within it), so that whatever is over it is left
@@ -1212,6 +1240,11 @@ fn rules_digest_with_scoped(
     if host_wave32 && facts.own_bits {
         push_tag!(13);
         f.bytes(scoped_own_bits);
+        any = true;
+    }
+    // [`LAMP_SHADOW_FENCE`]
+    if code.is_some_and(|(len, fnv)| LAMP_SHADOW_FENCE.contains(&(len as usize, fnv))) {
+        push_tag!(44);
         any = true;
     }
     // (`emit_forms` may also take lane pairs for a group of one console wave with a loop or
@@ -2215,6 +2248,23 @@ mod tests {
                 (0x6f94, vec![line("v_lshl_or_b32 v6, v6, 2, v7")]),
             ]
         );
+    }
+
+    /// The programs of the lamps' shadows with fenced group memory are each named once, and that
+    /// they are reaches their digest and no other's.
+    #[test]
+    fn the_lamp_shadow_fence_reaches_its_programs_digests_alone() {
+        let digest = |len: usize, fnv: u64| {
+            cached_rules_digest(0, Some((len as u32, fnv)), ProgramFacts::of(None), Rules::default(), false)
+        };
+        let other = digest(8, 1);
+        for (n, &(len, fnv)) in LAMP_SHADOW_FENCE.iter().enumerate() {
+            assert!(len % 4 == 0 && !LAMP_SHADOW_FENCE[..n].contains(&(len, fnv)));
+            assert!(has_code_rule(Some((len as u32, fnv))));
+            assert_ne!(digest(len, fnv), other, "{fnv:016x}");
+            assert_eq!(digest(len, fnv ^ 1), other, "{fnv:016x}");
+        }
+        assert!(!fences_group_memory(&[0; 8]));
     }
 
     /// The two writers take the replacements' layout only while those are said to be used, and

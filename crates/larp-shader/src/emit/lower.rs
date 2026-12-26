@@ -30,6 +30,9 @@ pub(super) mod rayquery;
 /// Typed buffer accesses that move 16-bit halves, a child module likewise.
 #[path = "halves.rs"]
 mod halves;
+
+#[path = "store_waits.rs"]
+pub(super) mod store_waits;
 /// `v_perm_b32` and `v_movrels_b32` lowering, a child module likewise.
 #[path = "lower/perm.rs"]
 mod perm;
@@ -2077,6 +2080,10 @@ struct Fixed<'a> {
     left: Vec<crate::ir::Left>,
     half_outputs: HashMap<u8, (bool, Option<u8>)>,
     uav_regions: Option<Vec<usize>>,
+    /// Whether the program is one of `by_hash::LAMP_SHADOW_FENCE`.
+    lds_fence: bool,
+    /// The console's waits for stores that become a barrier ([`store_waits::of`]).
+    store_waits: HashMap<(usize, usize), u32>,
     lift: Option<&'a super::lift::LiftPlan>,
 }
 
@@ -2229,6 +2236,8 @@ impl<'a> Fixed<'a> {
                     && (i.name().contains("store") || i.name().contains("atomic"))
             }) && p.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name() == "s_barrier"))
                 .then(|| uav_regions(p, x.st)),
+            lds_fence: super::by_hash::fences_group_memory(&x.native.code),
+            store_waits: store_waits::of(x),
             lift,
         }
     }
@@ -7153,6 +7162,7 @@ fn forms_for(asked: [Option<bool>; 5], intel: bool, amd_defaults: bool, wine: bo
 /// and at night, on an Arc B580 (#2246). From MaxiMaster3557's cnf-larp-arc-b580
 /// (`0fbca5ac`, after Darner `d5c0c45` / `40e1af8`), where it follows any Intel adapter;
 /// here it is one of [`intel_forms`]: an Intel card under Windows, or as the variable asks.
+/// The programs of `by_hash::LAMP_SHADOW_FENCE` have the fence on every card.
 pub fn lds_wave_fence_on() -> bool {
     intel_forms() & INTEL_LDS_WAVE_FENCE != 0
 }
@@ -10592,7 +10602,7 @@ impl<'a> Lower<'a> {
                     self.lds_meeting();
                 }
             }
-            let sese_runs = if sese_enabled {
+            let mut sese_runs = if sese_enabled {
                 let mesh_idx = self.mesh_alloc.as_ref().and_then(|plan| {
                     (plan.alloc_at.0 == b).then_some(plan.alloc_at.1).flatten()
                 });
@@ -10614,9 +10624,14 @@ impl<'a> Lower<'a> {
             } else {
                 HashMap::new()
             };
+            // (a run goes behind one branch, and its instructions are not lowered in their order)
+            sese_runs.retain(|&start, run| {
+                !self.fixed.store_waits.keys().any(|&(at, i)| at == b && start < i && i < run.end)
+            });
             let mut i = 0;
             self.float_mode = self.float_modes[b];
             while i < p.blocks[b].insts.len() {
+                self.store_wait(b, i);
                 if self
                     .mesh_alloc
                     .as_ref()
@@ -10728,6 +10743,7 @@ impl<'a> Lower<'a> {
                 if let Some(end) = self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end) {
                     self.close_span();
                     for j in i + 1..end {
+                        self.store_wait(b, j);
                         self.section_inst(b, j, i);
                         self.float_mode = self.float_mode.after(&p.blocks[b].insts[j]);
                     }
@@ -10736,6 +10752,7 @@ impl<'a> Lower<'a> {
                 }
                 i += 1;
             }
+            self.store_wait(b, i);
             self.close_span();
             if self
                 .mesh_alloc
@@ -15923,8 +15940,7 @@ impl<'a> Lower<'a> {
             && self.s.lds_dwords > 0
             && matches!(inst.fields, Fields::Ds { .. })
             && !(name.starts_with("ds_swizzle") || name.contains("permute"))
-            && lds_wave_fence_on()
-            && !super::by_hash::current_no_lds_fence();
+            && (self.fixed.lds_fence || lds_wave_fence_on() && !super::by_hash::current_no_lds_fence());
         if live.is_none() || lds_barrier || lds_wave_fence {
             self.close_span();
         }
@@ -16138,6 +16154,19 @@ impl<'a> Lower<'a> {
     fn lds_meeting(&mut self) {
         self.meets.push(self.cur_ir);
         let mode = self.meeting_mode();
+        let void = self.s.t.void;
+        self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+    }
+
+    /// The barrier of a console wait for stores that stands before instruction `i` of block
+    /// `b` ([`store_waits`]), if one does.
+    fn store_wait(&mut self, b: usize, i: usize) {
+        let Some(&mode) = self.fixed.store_waits.get(&(b, i)) else { return };
+        self.close_span();
+        if mode & 1 != 0 {
+            self.meets.push(b);
+        }
+        let mode = self.s.m.i32(mode);
         let void = self.s.t.void;
         self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
     }
@@ -31912,6 +31941,10 @@ mod lds_fence_tests {
         assert_eq!(fenced.cs_group_size, 32, "4x8 threadgroup reports 32 threads");
         assert_eq!(run(false, false).lds_fences, 0, "no fence with the switch off");
         assert_eq!(run(true, true).lds_fences, 0, "no fence when Rule::NoLdsFence suppresses it");
+        // A program of `by_hash::LAMP_SHADOW_FENCE` has both on a card without the switch.
+        crate::scope::with_cell(&super::super::by_hash::TEST_FENCES_GROUP_MEMORY, true, || {
+            assert_eq!(run(false, false).lds_fences, 2, "a listed program");
+        });
     }
 
     /// The wave size and the group barriers made and left out for the LDS accesses of a native
