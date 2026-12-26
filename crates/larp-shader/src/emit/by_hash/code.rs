@@ -777,5 +777,30 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
     },
     Code { len: 2240, fnv: 0x344d95a200f626b7, every_host: true, from: 0x798, to: 0x79c,
         words: &[0x9304_0D0C] }, // s_mul_i32 s4, s12, s13 (the list stride)
+    // The reflections' ray hit program (f0c91b4d2578f5bf), on hosts that run its translation
+    // (waves of 64 lanes; the others take `shaders/replace`, which has the same change). Nine
+    // places fade a reflection out by a noise per pixel shifted by the frame number, s48, of
+    // which the title keeps the last three bits: eight patterns, over and over. The camera's
+    // own shift per frame repeats every 8, 14, 18, 24 or 32 frames (by the upscaler's mode),
+    // so a point of the picture met one pattern of the eight, or four, and the fade stood as
+    // grain. Each takes the whole number; its last eight bits are kept a step later.
+    Code { len: 16512, fnv: 0xdba2_8495_e5b3_36c0, every_host: true, from: 0x32ac, to: 0x32b0,
+        words: &[0xBE97_0330] }, // s_mov_b32 s23, s48 (s_and_b32 s23, s48, 7)
+    Code { len: 16512, fnv: 0xdba2_8495_e5b3_36c0, every_host: true, from: 0x3368, to: 0x336c,
+        words: &[0xBE97_0330] }, // s_mov_b32 s23, s48 (s_and_b32 s23, s48, 7)
+    Code { len: 16512, fnv: 0xdba2_8495_e5b3_36c0, every_host: true, from: 0x3428, to: 0x342c,
+        words: &[0xBE97_0330] }, // s_mov_b32 s23, s48 (s_and_b32 s23, s48, 7)
+    Code { len: 16512, fnv: 0xdba2_8495_e5b3_36c0, every_host: true, from: 0x3690, to: 0x3694,
+        words: &[0xBE97_0330] }, // s_mov_b32 s23, s48 (s_and_b32 s23, s48, 7)
+    Code { len: 16512, fnv: 0xdba2_8495_e5b3_36c0, every_host: true, from: 0x374c, to: 0x3750,
+        words: &[0xBE97_0330] }, // s_mov_b32 s23, s48 (s_and_b32 s23, s48, 7)
+    Code { len: 16512, fnv: 0xdba2_8495_e5b3_36c0, every_host: true, from: 0x37fc, to: 0x3800,
+        words: &[0xBE97_0330] }, // s_mov_b32 s23, s48 (s_and_b32 s23, s48, 7)
+    Code { len: 16512, fnv: 0xdba2_8495_e5b3_36c0, every_host: true, from: 0x39c8, to: 0x39cc,
+        words: &[0xBE94_0330] }, // s_mov_b32 s20, s48 (s_and_b32 s20, s48, 7)
+    Code { len: 16512, fnv: 0xdba2_8495_e5b3_36c0, every_host: true, from: 0x3a84, to: 0x3a88,
+        words: &[0xBE94_0330] }, // s_mov_b32 s20, s48 (s_and_b32 s20, s48, 7)
+    Code { len: 16512, fnv: 0xdba2_8495_e5b3_36c0, every_host: true, from: 0x3b34, to: 0x3b38,
+        words: &[0xBE84_0330] }, // s_mov_b32 s4, s48 (s_and_b32 s4, s48, 7)
 ]
 }
