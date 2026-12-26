@@ -750,6 +750,17 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
             // 1d8 s_nop 0
         ],
     },
+    // CS_DepthProcessingHBO (2f03a2df10503cef), which writes a byte for each 16 x 16-pixel tile
+    // that the sun's shadows are chosen by: four bits of the tile (s8, at most 15) and above them
+    // four that are an OR over the wave (s20, read at 0xbe8). The OR can hold more than four bits,
+    // and all of it went into the number stored. A number over 255 is stored by the host as 255,
+    // every bit of both halves set: a black square on sunlit ground. The four bits are kept apart
+    // in s9, which nothing else uses here, before 0x1334 loads over s20. No scalar condition of
+    // the two is read before the next one is made (0x1390).
+    Code { len: 7424, fnv: 0x7c6d_ae8c_1b0c_607b, every_host: true, from: 0x1330, to: 0x1334,
+        words: &[0x8709_8F14] }, // s_and_b32 s9, s20, 15
+    Code { len: 7424, fnv: 0x7c6d_ae8c_1b0c_607b, every_host: true, from: 0x1354, to: 0x1358,
+        words: &[0x98AE_0809] }, // s_lshl4_add_u32 s46, s9, s8
     // CS_GenerateRayCoords (022eb4531da1421b) emits a 2x2 block of fog
     // reconstruction tiles per group. The final group can extend one tile
     // past the visible grid on either axis. Padding must never take a slot
