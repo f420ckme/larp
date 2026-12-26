@@ -139,6 +139,25 @@ pub(crate) fn replace_code(code: &mut [u8]) {
     }
 }
 
+/// (code length, [`code_key`]): the programs that number the dwords of a pixel's ray record as
+/// `uint(3.0 * index)` and are given `3 * uint(index)`: see the file.
+const WHOLE_RECORDS: &[(usize, u64)] = include!("by_hash/whole_records.rs");
+
+/// Whether the program of `code` (its GFX10 code as stored) is one of [`WHOLE_RECORDS`].
+pub(super) fn whole_records(code: &[u8]) -> bool {
+    #[cfg(test)]
+    if TEST_WHOLE_RECORDS.get() {
+        return true;
+    }
+    WHOLE_RECORDS.iter().any(|&(len, _)| len == code.len()) && WHOLE_RECORDS.contains(&(code.len(), code_key(code)))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`whole_records`] of any program.
+    pub(super) static TEST_WHOLE_RECORDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// The FNV-1a (64-bit) of a program's code as stored: with the code's length, the key of a
 /// [`Code`] rule.
 pub fn code_key(bytes: &[u8]) -> u64 {
@@ -156,6 +175,7 @@ pub fn has_code_rule(code: Option<CodeKey>) -> bool {
         .chain(LAMP_CONTACT)
         .chain(HEAT_HAZE)
         .any(|r| r.len == len as usize && r.fnv == fnv)
+        || WHOLE_RECORDS.contains(&(len as usize, fnv))
 }
 
 /// What is overridden for one program. The default overrides nothing.
@@ -1087,6 +1107,11 @@ fn rules_digest_with_scoped(
     }
     let (fed, has_site) = feed_static(h, r, &mut f, &mut log);
     any |= fed;
+    // [`WHOLE_RECORDS`]
+    if code.is_some_and(|(len, fnv)| WHOLE_RECORDS.contains(&(len as usize, fnv))) {
+        push_tag!(43);
+        any = true;
+    }
     // (tag 11 for scoped `emit/rayquery.rs` and `emit/sites/plan.rs`)
     if has_site {
         push_tag!(11);
@@ -1993,6 +2018,46 @@ mod tests {
         let on = used();
         use_linear_shadow_atlas(false);
         assert_eq!((on, used()), ([3, 5], [0, 0]));
+    }
+
+    /// The programs with whole record indices are each named once, and that they are reaches
+    /// their digest and no other's.
+    #[test]
+    fn whole_records_reach_their_programs_digests_alone() {
+        let digest = |len: usize, fnv: u64| {
+            cached_rules_digest(0, Some((len as u32, fnv)), ProgramFacts::of(None), Rules::default(), false)
+        };
+        let other = digest(8, 1);
+        for (n, &(len, fnv)) in WHOLE_RECORDS.iter().enumerate() {
+            assert!(len % 4 == 0 && !WHOLE_RECORDS[..n].contains(&(len, fnv)));
+            assert!(has_code_rule(Some((len as u32, fnv))));
+            assert_ne!(digest(len, fnv), other, "{fnv:016x}");
+            assert_eq!(digest(len, fnv ^ 1), other, "{fnv:016x}");
+        }
+        assert!(!whole_records(&[0; 8]));
+    }
+
+    /// No replacement numbers a pixel's ray record by a float product: `3.0 * (y * width + x)`
+    /// rounds from 2^24 on, and the materials' own programs read the record at the whole number.
+    #[test]
+    fn the_replacements_number_ray_records_in_integers() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../shaders/replace");
+        let mut whole = 0;
+        for file in std::fs::read_dir(dir).expect(dir) {
+            let path = file.unwrap().path();
+            if path.extension().is_none_or(|e| e != "hlsl") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            for line in text.lines() {
+                whole += usize::from(line.contains("(3u * uint(_") || line.contains("= 3u * uint(_"));
+                let Some((_, factor)) = line.split_once("= 3.0f * _") else { continue };
+                let index = format!("float _{} = mad(", factor.trim_end().trim_end_matches(';'));
+                let made = text.lines().find(|l| l.trim_start().starts_with(&index));
+                assert!(made.is_none(), "{}: {}", path.display(), line.trim());
+            }
+        }
+        assert_eq!(whole, 12, "the replacements that write or read a record");
     }
 
     /// The local-shadow classifier and the whole-tile screen trace run as console waves.

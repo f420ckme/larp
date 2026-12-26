@@ -2493,6 +2493,9 @@ struct Lower<'a> {
     /// Pre-rounding f32 inputs for halves in a packed FMA chain, keyed by
     /// the emitted dword. A select or phi has its own V and cannot hit.
     half_inputs: FxHashMap<V, [Option<V>; 2]>,
+    /// In a program of `by_hash::WHOLE_RECORDS`: the factor of each product by 3.0, by the
+    /// product as emitted (a select or phi of it has its own V and cannot hit).
+    tripled: Option<FxHashMap<V, V>>,
     /// Phis of `half` beside phis of dwords, by dword phi, half (`true`: high), and
     /// whether guarded NaN payloads are kept (`keep_nan_payload`): see [`Module::packed_half`].
     half_phis: FxHashMap<(V, bool, bool), V>,
@@ -9457,6 +9460,7 @@ impl<'a> Lower<'a> {
             vals: FxHashMap::default(),
             floats: FxHashMap::default(),
             half_inputs: FxHashMap::default(),
+            tripled: super::by_hash::whole_records(&x.native.code).then(FxHashMap::default),
             half_phis: FxHashMap::default(),
             block: vec![None; p.blocks.len()],
             cur: 0,
@@ -19959,6 +19963,12 @@ impl<'a> Lower<'a> {
                     "v_max_f32" => self.max_min(true, a, bb),
                     _ => self.max_min(false, a, bb),
                 };
+                if let ("v_mul_f32" | "v_mul_legacy_f32", Some(tripled)) = (name, &mut self.tripled) {
+                    let three = |x: V| self.s.m.float_k(x) == Some(3.0);
+                    if three(a) || three(bb) {
+                        tripled.insert(r, if three(a) { bb } else { a });
+                    }
+                }
                 float(self, r)
             }
             "v_fma_f32" | "v_fmaak_f32" | "v_fmamk_f32" => {
@@ -20237,6 +20247,14 @@ impl<'a> Lower<'a> {
             }
             "v_cvt_i32_f32" | "v_cvt_u32_f32" | "v_cvt_flr_i32_f32" | "v_cvt_rpi_i32_f32" => {
                 let mut a = f(self, 0)?;
+                if name == "v_cvt_u32_f32"
+                    && let Some(&index) = self.tripled.as_ref().and_then(|t| t.get(&a))
+                {
+                    let index = self.s.m.cast(c, Cast::FpToUi, index, self.s.t.i32);
+                    let three = self.s.m.i32(3);
+                    let r = self.s.m.bin(c, Bin::Mul, index, three);
+                    return int(self, r);
+                }
                 if name == "v_cvt_rpi_i32_f32" {
                     // Floor the exact `x + 0.5`: an f32 addition first rounds
                     // values just below 0.5 (e.g. 0.49999997) up to 1.0 and

@@ -2851,6 +2851,40 @@ pub(super) mod gpu {
         }
     }
 
+    /// The first dword of a pixel's ray record, `uint(3.0 * index)` with the index a float: in a
+    /// program `by_hash::WHOLE_RECORDS` names it is the whole number, past 2^24 too. In any
+    /// other it is what the title's instructions give, rounded there.
+    #[test]
+    fn a_ray_records_place_is_whole_past_two_to_the_24() {
+        use super::super::by_hash::TEST_WHOLE_RECORDS;
+
+        // f32 of the width, the row and the column (v1..v3), and row * width + column
+        let mut body = vec![vop1(0x006, 5, vgpr(1)), vop1(0x006, 6, vgpr(2)), vop1(0x006, 7, vgpr(3))];
+        body.extend([0xD54B_0008, u32::from(vgpr(5)) | u32::from(vgpr(6)) << 9 | u32::from(vgpr(7)) << 18]); // v_fma_f32
+        body.extend([7 << 25 | 9 << 17 | 8 << 9 | 255, 3.0f32.to_bits()]); // v_mul_legacy_f32 v9, 3.0, v8
+        body.push(vop1(0x007, 0, vgpr(9))); // v_cvt_u32_f32
+        let at = |width: u32, row: u32, column: u32| [width, row, column, 0];
+        let cases = [
+            at(1920, 0, 0),
+            at(1920, 0, 1),
+            at(1920, 1079, 1919),
+            at(4096, 1365, 1365), // index 5,592,405: the last whose product is below 2^24
+            at(4096, 1365, 1367),
+            at(3840, 2159, 3837),
+            at(3840, 2159, 3839),
+            at(4096, 4095, 4095), // index 2^24 - 1
+        ];
+        for whole in [true, false] {
+            let shader = crate::scope::with_cell(&TEST_WHOLE_RECORDS, whole, || build_valu_cs(&body));
+            run_cases(&shader, &cases, |backend, [width, row, column, _], got| {
+                let index = row * width + column;
+                let want = if whole { 3 * index } else { (3.0 * index as f32) as u32 };
+                assert_eq!(got, want, "{backend}: index {index}, whole {whole}");
+            });
+        }
+        assert_ne!((3.0 * 8_294_397_f32) as u32, 3 * 8_294_397, "the title's product rounds here");
+    }
+
     /// A program that shares group memory across host waves gives the same results without the
     /// barriers `LARP_W32_BARRIER_OPT` leaves out: the second of a pair, and the one between two
     /// reads. Thread n writes n, then reads what threads n ^ 32 and n ^ 1 wrote.
