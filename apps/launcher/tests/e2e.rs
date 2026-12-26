@@ -1663,7 +1663,7 @@ fn leftovers_of_an_old_driver_are_cleared_after_asking() {
         use std::os::windows::fs::OpenOptionsExt;
         const SHARE_READ: u32 = 1;
         let game = std::fs::OpenOptions::new().read(true).share_mode(SHARE_READ).open(app.larp_exe());
-        app.confirmed(Confirm::ClearLeftovers(found));
+        app.confirmed(Confirm::ClearLeftovers(found.clone()));
         assert_eq!(last_kind(&app), NoticeKind::Error);
         assert!(app.task.is_none() && before.is_dir());
         drop(game.unwrap());

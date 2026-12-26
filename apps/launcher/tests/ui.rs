@@ -1580,7 +1580,7 @@ fn settings_says_what_the_folders_take_and_asks_before_clearing() {
             name: "Compiled shaders",
             size: Size { bytes: 9 << 30, at_least: true },
         }],
-        leftovers: Leftovers { folders: 2, bytes: 6 << 30 },
+        leftovers: Leftovers { folders: 2, bytes: 6 << 30, ..Default::default() },
     });
     h.run_steps(3);
     assert!(has(&h, "Compiled shaders: at least 9.0 GB"));

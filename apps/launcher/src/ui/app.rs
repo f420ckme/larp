@@ -2378,7 +2378,7 @@ impl App {
         match what {
             Confirm::RestoreSaves(path) => self.restore_saves(&path),
             Confirm::CarryCache(plan) => self.carry_cache(plan),
-            Confirm::ClearLeftovers(_) => self.clear_leftovers(),
+            Confirm::ClearLeftovers(found) => self.clear_leftovers(found),
             Confirm::BringInSaves(found) => self.bring_in_saves(&found),
             Confirm::Rollback => self.rollback(),
             Confirm::ResetSettings => self.reset_settings(),
