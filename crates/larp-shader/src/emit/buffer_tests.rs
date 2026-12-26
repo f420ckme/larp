@@ -3935,6 +3935,39 @@ pub(super) mod gpu {
         counter_forms_for(body, [64, 1, 1], wave32)
     }
 
+    /// The weight of the bounced light's history as `by_hash::LOW_LIGHT_HISTORY` has it: times
+    /// the match of the surfaces where the tolerance they are compared with is above 0, and left
+    /// alone where it is not and nothing was compared. The title's multiplication alone takes the
+    /// match, 0, there too.
+    #[test]
+    fn the_lights_history_keeps_its_weight_where_no_surface_was_compared() {
+        let rules: Vec<_> = super::super::by_hash::low_light_history_words().collect();
+        let [(at, there), (behind, detour)] = rules[..] else { panic!("two stretches") };
+        let body = |ours: bool| {
+            let mut body = vec![s_mov_b32(42, 0), vop1(0x001, 35, sgpr(1)), vop1(0x001, 52, sgpr(2))];
+            let first = body.len();
+            body.push(if ours { there[0] } else { detour[2] });
+            body.push(vop1(0x001, 0, vgpr(35)));
+            // over the distance the title's program has between the two
+            let end = first + (behind - at) / 4 + detour.len();
+            body.push(0xBF82_0000 | (end - body.len() - 1) as u32);
+            body.resize(end - detour.len(), 0xBF80_0000);
+            body.extend(detour);
+            body
+        };
+        let cases = [0.0f32, -0.0, -1.0, 0.25, 1.0e-30].map(|tolerance| {
+            [[0.75f32, 0.0], [0.75, 0.5]].map(|[weight, found]| [tolerance.to_bits(), weight.to_bits(), found.to_bits(), 0])
+        });
+        for ours in [true, false] {
+            run_cases(&build_valu_cs(&body(ours)), cases.as_flattened(), |backend, case, got| {
+                let [tolerance, weight, found, _] = case.map(f32::from_bits);
+                let kept = ours && tolerance <= 0.0;
+                let want = if kept { weight } else { weight * found };
+                assert_eq!(f32::from_bits(got), want, "{backend}: ours {ours}, tolerance {tolerance}, match {found}");
+            });
+        }
+    }
+
     #[test]
     fn multiple_returning_lds_counter_atomics_take_lane_pairs() {
         let body = &[

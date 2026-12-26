@@ -127,6 +127,23 @@ fn lamp_contact_shadows_left_out() -> bool {
     *OFF.get_or_init(|| larp_core::switch::asked("LARP_LAMP_CONTACT_SHADOWS") == Some(false))
 }
 
+/// The bounced light's history kept where the comparison of surfaces is skipped, as at the
+/// setting Low ([`low_light_history`]): see the file.
+const LOW_LIGHT_HISTORY: &[Code] = include!("by_hash/low_light_history.rs");
+
+/// Whether the program of [`LOW_LIGHT_HISTORY`] is translated with its rules: on, unless
+/// `LARP_LOW_LIGHT_HISTORY` is an off word. No other program depends on it.
+fn low_light_history() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::asked("LARP_LOW_LIGHT_HISTORY") != Some(false))
+}
+
+/// The rules of [`LOW_LIGHT_HISTORY`] for the program whose code has `len` bytes and
+/// [`code_key`] `fnv`, if `on`.
+fn low_light_history_rules(len: usize, fnv: u64, on: bool) -> impl Iterator<Item = &'static Code> {
+    LOW_LIGHT_HISTORY.iter().filter(move |r| on && r.len == len && r.fnv == fnv)
+}
+
 /// The replacement of CS_DefragHeap_ComputeRelocations' scan (0xcc..0x5dc), for the two builds
 /// of the program in [`CODE`]: see the comment of the first.
 const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
@@ -142,6 +159,7 @@ fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
 /// [`code_rules`] of a program whose code has `len` bytes and [`code_key`] `fnv`.
 fn code_rules_for_key(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
     code_rules_with(len, fnv, linear_shadow_atlas(), lamp_contact_shadows_left_out(), heat_haze_left_out())
+        .chain(low_light_history_rules(len, fnv, low_light_history()))
 }
 
 /// [`code_rules_for_key`], with those of [`SHADOW_ATLAS`] if `linear_atlas`, those of
@@ -212,6 +230,7 @@ pub fn has_code_rule(code: Option<CodeKey>) -> bool {
         .chain(SHADOW_ATLAS)
         .chain(LAMP_CONTACT)
         .chain(HEAT_HAZE)
+        .chain(LOW_LIGHT_HISTORY)
         .any(|r| r.len == len as usize && r.fnv == fnv)
         || WHOLE_RECORDS.contains(&(len as usize, fnv))
 }
@@ -324,6 +343,12 @@ pub(super) fn wide_joins_any_group(hash: u64) -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     PROGRAMS.contains(&hash)
         && *ON.get_or_init(|| larp_core::switch::exact_on("LARP_WIDE_JOINS_ANY_GROUP", "1"))
+}
+
+/// For tests: the words of [`LOW_LIGHT_HISTORY`] by the offset they lie at.
+#[cfg(test)]
+pub(super) fn low_light_history_words() -> impl Iterator<Item = (usize, &'static [u32])> {
+    LOW_LIGHT_HISTORY.iter().map(|r| (r.from, r.words))
 }
 
 #[cfg(test)]
@@ -2333,6 +2358,35 @@ mod tests {
                 code_rules_with(rule.len, rule.fnv, false, false, false).count()
             );
         }
+    }
+
+    /// The switch adds two rules to one program and nothing to any other: a multiplication
+    /// becomes a branch to unused words behind the program's end, which do it or leave it out and
+    /// come back to the instruction after it.
+    #[test]
+    fn low_light_history_goes_past_the_end_and_comes_back() {
+        let [there, detour] = LOW_LIGHT_HISTORY else { panic!("a branch and its detour") };
+        assert_eq!((there.len, there.fnv), (detour.len, detour.fnv));
+        assert!(there.every_host && detour.every_host);
+        assert!(there.to <= detour.from && detour.to <= there.len);
+        assert_eq!((there.to - there.from, detour.to - detour.from), (4, 4 * detour.words.len()));
+        let text = |words: &[u32]| -> Vec<String> {
+            let code: Vec<u8> = words.iter().chain(&[0xBF81_0000]).flat_map(|w| w.to_le_bytes()).collect();
+            crate::gfx10::decode(&code).unwrap().iter().map(|i| i.text(true)).collect()
+        };
+        assert_eq!(text(&detour.words[..1])[0], "s_cmp_le_i32 s42, 0");
+        assert_eq!(text(&detour.words[2..3])[0], "v_mul_legacy_f32 v35, v35, v52");
+        // where a branch at `at` goes, and which it is
+        let branch = |at: usize, word: u32| (word >> 16, at.wrapping_add_signed(4 + 4 * isize::from(word as u16 as i16)));
+        assert_eq!(branch(there.from, there.words[0]), (0xBF82, detour.from), "s_branch");
+        assert_eq!(branch(detour.from + 4, detour.words[1]), (0xBF85, detour.from + 12), "s_cbranch_scc1");
+        assert_eq!(branch(detour.from + 12, detour.words[3]), (0xBF82, there.to), "s_branch");
+        for (on, rules) in [(true, 2), (false, 0)] {
+            assert_eq!(low_light_history_rules(there.len, there.fnv, on).count(), rules);
+            assert_eq!(low_light_history_rules(there.len, there.fnv ^ 1, on).count(), 0);
+        }
+        assert!(has_code_rule(Some((there.len as u32, there.fnv))), "keyed by its code either way");
+        assert!(CODE.iter().all(|r| (r.len, r.fnv) != (there.len, there.fnv)));
     }
 
     /// The three optional sets are independent: each adds only its own rules, whatever is said
