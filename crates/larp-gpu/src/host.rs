@@ -32541,39 +32541,57 @@ mod meter_tests {
 
     /// A thread that bumps counters a Meter reads, as device tests of other
     /// modules do, until dropped.
-    struct Neighbour(
-        Arc<std::sync::atomic::AtomicBool>,
-        Option<std::thread::JoinHandle<()>>,
-    );
+    struct Neighbour {
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        /// Rounds of bumps done.
+        rounds: Arc<AtomicU32>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
 
     impl Neighbour {
         fn new() -> Self {
             let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let rounds = Arc::new(AtomicU32::new(0));
             let thread = std::thread::spawn({
-                let (stop, started) = (stop.clone(), started.clone());
+                let (stop, rounds) = (stop.clone(), rounds.clone());
                 move || {
                     while !stop.load(Ordering::Relaxed) {
                         crate::allocators::skipped();
                         crate::made::at("neighbour", 0);
                         CARD_PASSES[0].fetch_add(1, Ordering::Relaxed);
                         CARD_CLOCK_US[0].fetch_add(1, Ordering::Relaxed);
-                        started.store(true, Ordering::Relaxed);
+                        rounds.fetch_add(1, Ordering::Release);
                         std::thread::sleep(Duration::from_micros(100));
                     }
                 }
             });
-            while !started.load(Ordering::Relaxed) {
+            let neighbour = Neighbour {
+                stop,
+                rounds,
+                thread: Some(thread),
+            };
+            neighbour.wait_rounds(1);
+            neighbour
+        }
+
+        /// Waits until the thread has done `more` rounds from here on, which
+        /// can take long on a busy machine. After a minute it goes on without
+        /// them: the control then fails, and does not hang.
+        fn wait_rounds(&self, more: u32) {
+            let until = self.rounds.load(Ordering::Acquire) + more;
+            let began = std::time::Instant::now();
+            while self.rounds.load(Ordering::Acquire) < until
+                && began.elapsed() < Duration::from_secs(60)
+            {
                 std::thread::yield_now();
             }
-            Neighbour(stop, Some(thread))
         }
     }
 
     impl Drop for Neighbour {
         fn drop(&mut self) {
-            self.0.store(true, Ordering::Relaxed);
-            if let Some(thread) = self.1.take() {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(thread) = self.thread.take() {
                 let _ = thread.join();
             }
         }
@@ -32587,8 +32605,12 @@ mod meter_tests {
         alone(
             "a_neighbour_bumping_the_counters_reaches_a_meter_driven_in_this_process",
             || {
-                let _neighbour = Neighbour::new();
-                let reached = std::panic::catch_unwind(counters_taken_by_logged_lines_body);
+                let neighbour = Neighbour::new();
+                // Two rounds: the first may have begun before the wait, the
+                // second lies between the two lines as a whole.
+                let reached = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    counters_taken_by_logged_lines_body(|| neighbour.wait_rounds(2));
+                }));
                 assert!(
                     reached.is_err(),
                     "a neighbour's counts were not in the lines"
@@ -33302,11 +33324,13 @@ mod meter_tests {
     fn counters_taken_by_logged_lines_are_per_frame_since_the_last_line() {
         alone(
             "counters_taken_by_logged_lines_are_per_frame_since_the_last_line",
-            counters_taken_by_logged_lines_body,
+            || counters_taken_by_logged_lines_body(|| {}),
         );
     }
 
-    fn counters_taken_by_logged_lines_body() {
+    /// `between` runs after the first checked line and before the frames of
+    /// the second.
+    fn counters_taken_by_logged_lines_body(between: impl FnOnce()) {
         let _serial = serial();
         let lines = Arc::new(Mutex::new(Vec::new()));
         tracing::subscriber::with_default(Lines(lines.clone(), tracing::Level::DEBUG), || {
@@ -33374,6 +33398,7 @@ mod meter_tests {
             for _ in 0..50 {
                 crate::allocators::skipped();
             }
+            between();
             second(&mut meter, hwnd, 5, Duration::from_secs(5));
         });
         let lines = texts(&lines.lock().unwrap());
