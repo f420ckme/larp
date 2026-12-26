@@ -4511,6 +4511,10 @@ mod tests {
             );
             let hr = XTaskQueueTerminate(ctx.other_q, true, std::ptr::null_mut(), None);
             *lock(&ctx.other_term_hr) = Some(hr);
+            // The delayed task runs on another worker, so the fourth event can
+            // come before this result: the test waits for both.
+            let _events = lock(&ctx.events);
+            ctx.done.notify_all();
         }
 
         extern "system" fn inner_immediate_cb(ctx: *mut c_void, canceled: bool) {
@@ -4567,7 +4571,9 @@ mod tests {
         let guard = lock(&ctx.events);
         let (guard, _) = ctx
             .done
-            .wait_timeout_while(guard, Duration::from_secs(30), |e| e.len() < 4)
+            .wait_timeout_while(guard, Duration::from_secs(30), |e| {
+                e.len() < 4 || lock(&ctx.other_term_hr).is_none()
+            })
             .unwrap_or_else(|e| e.into_inner());
         let events = guard.clone();
         drop(guard);
