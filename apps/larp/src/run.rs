@@ -332,6 +332,7 @@ pub fn run(
         crate::hooks::record_set_guard(&hash, image.base(), image.info().size_of_image as usize);
     }
     crate::hooks::frame_batch_take(&hash, image.base());
+    larp_loader::entry_type::install(&hash, image.base());
     let sections = image.info().sections.iter().map(|s| (s.name.as_str(), s.rva, s.virtual_size));
     // SAFETY: the mapped title image, never unmapped; no title thread runs yet.
     unsafe { crate::stale_job::install(&hash, image.base(), crate::stale_job::constant_data(sections)) };

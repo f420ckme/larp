@@ -233,6 +233,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_FAST_BIND_DIRTY",
     // Only which submissions of the two host queues wait for each other.
     "LARP_NARROW_RT_ORDER",
+    // What the title is told of a pack entry without a type (`larp_loader::entry_type`).
+    "LARP_ENTRY_TYPE_GUARD",
     "LARP_DSTORAGE_CACHE_ZLIB",
     "LARP_LAZY_BARRIERS",
     // Whether a script's read through a null address ends the title (`larp_loader::empty_reads`).
@@ -2427,6 +2429,7 @@ mod tests {
         assert!(!affects_blobs(OsStr::new("LARP_DIRTY_UPLOAD")));
         assert!(!affects_blobs(OsStr::new("LARP_CLEAN_EXIT")));
         assert!(!affects_blobs(OsStr::new("LARP_DRIVER_CACHE_FILL")));
+        assert!(!affects_blobs(OsStr::new("LARP_ENTRY_TYPE_GUARD")));
         assert!(!affects_blobs(OsStr::new("LARP_ASYNC_SAVE_COMMITS")));
         assert!(!affects_blobs(OsStr::new("LARP_EMPTY_READS")));
         assert!(RUNTIME_ONLY.contains(&"LARP_DEFER_LISTS"));
