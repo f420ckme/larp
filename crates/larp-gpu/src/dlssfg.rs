@@ -1328,12 +1328,91 @@ impl<C> CopyPool<C> {
     }
 }
 
+impl<C> CopyPool<Arc<C>> {
+    /// At most one pool-only copy set, after all metadata owners and the
+    /// present fences are satisfied. A delayed or retained recording holds its
+    /// own Arc; no count of one can rise behind this pool's lock.
+    fn take_idle_input(&mut self, submitted: bool, off_signal: u64, reached: impl Fn(u64) -> bool) -> Option<Arc<C>> {
+        if submitted || self.presenting.is_some() || self.owned()
+            || off_signal == 0 || !reached(off_signal)
+        {
+            return None;
+        }
+        let at = self.slots.iter().position(|slot| {
+            reached(slot.release)
+                && slot.copies.as_ref().is_some_and(|copies| Arc::strong_count(copies) == 1)
+        })?;
+        let gone = std::mem::replace(&mut self.slots[at], CopySlot::empty()).copies;
+        if self.last_tagged == Some(at) {
+            self.last_tagged = None;
+        }
+        gone
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn explicit_off_input_trim_releases_only_one_unused_set_after_its_fences() {
+    let mut pool = CopyPool::new();
+    pool.install(0, Arc::new(0));
+    pool.install(1, Arc::new(1));
+    let mut submitted = Some(0usize);
+    assert!(take_submitted_for_present(&mut pool, &mut submitted, false, |s| *s).is_none());
+    assert!(submitted.is_none() && pool.slots[0].copies.is_some());
+    pool.last_tagged = Some(0);
+    pool.slots[0].release = 10;
+    pool.slots[1].owner = Some(9);
+    assert!(pool.take_idle_input(false, 11, |_| true).is_none());
+    pool.slots[1].owner = None;
+    pool.slots[1].release = 12;
+    pool.presenting = Some(1);
+    assert!(pool.take_idle_input(false, 11, |_| true).is_none());
+    pool.presenting = None;
+    assert!(pool.take_idle_input(true, 11, |_| true).is_none());
+    assert!(pool.take_idle_input(false, 0, |_| true).is_none());
+    assert!(pool.take_idle_input(false, 11, |v| v <= 10).is_none());
+    let retained = pool.slots[0].copies.as_ref().unwrap().clone();
+    assert!(pool.take_idle_input(false, 11, |v| v <= 11).is_none());
+    drop(retained);
+    assert_eq!(pool.take_idle_input(false, 11, |v| v <= 11).as_deref(), Some(&0));
+    assert!(pool.last_tagged.is_none() && pool.slots[0].release == 0);
+    assert!(pool.slots[1].copies.is_some());
+    assert!(pool.take_idle_input(false, 11, |v| v <= 11).is_none());
+    assert_eq!(pool.take_idle_input(false, 11, |v| v <= 12).as_deref(), Some(&1));
+    assert!(pool.take_idle_input(false, 11, |_| true).is_none());
+}
+
 /// The sets of copies frames take in turn ([`CopyPool`]). Lock order: before
 /// [`SUBMITTED`]; [`PENDING`] is never held when it is taken.
 static COPIES: Mutex<CopyPool<Arc<InputCopies>>> = Mutex::new(CopyPool::new());
 
 /// A set of [`COPIES`] is held for a recorded dispatch ([`CopyPool::owned`]).
 static COPY_OWNED: AtomicBool = AtomicBool::new(false);
+
+/// A successfully disabled Streamline present asks for one old input set to
+/// go. The caller has sent a real present signal after the off present;
+/// the first completed off signal and set's own release must be reached. Never hold the pool while
+/// querying a fence or releasing its last COM reference.
+pub(crate) fn trim_idle_streamline_inputs(off_signal: u64) {
+    if asked_count() != 0 || generated_each() != 0 || !crate::slfg::live()
+        || crate::slfg::present_queue().is_none()
+    {
+        return;
+    }
+    let reached = crate::slfg::present_reached_by_now();
+    let gone = {
+        let Ok(mut pool) = COPIES.try_lock() else { return };
+        let Ok(submitted) = SUBMITTED.try_lock() else { return };
+        if asked_count() != 0 {
+            return;
+        }
+        pool.take_idle_input(submitted.is_some(), off_signal, reached)
+    };
+    if gone.is_some() {
+        tracing::debug!("Streamline: idle depth and motion-vector copy set released after explicit frame generation off");
+    }
+    drop(gone);
+}
 
 /// Dispatches whose copies were left out since the last report: every set
 /// was in use.
@@ -7675,6 +7754,7 @@ pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
 /// history on both the native presenting side and Streamline, preserving
 /// unsubmitted recordings in `PENDING` and any timed-out presenting side.
 pub(crate) fn discard_skipped_present() {
+    crate::slfg::reset_input_off_trim();
     discard_skipped_present_with(
         &PRESENTING,
         |p| {

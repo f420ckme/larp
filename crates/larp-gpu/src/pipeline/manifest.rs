@@ -384,6 +384,7 @@ const RUNTIME_ONLY: &[&str] = &[
     // pipelines, so no pipeline's description or translation follows from it.
     "LARP_SL_UI",
     "LARP_SL_UI_IDLE_SPARES",
+    "LARP_SL_INPUT_IDLE_TRIM",
     // Whether Streamline's swap chain presents on its own direct queue
     // (`slfg` `own_present_queue`): queue and present synchronization only;
     // no pipeline's description or translation follows from it.
@@ -1852,6 +1853,8 @@ mod tests {
             ("LARP_KEPT_MIPS_MB", "0"),
             ("LARP_SL_UI_IDLE_SPARES", "0"),
             ("LARP_SL_UI_IDLE_SPARES", "1"),
+            ("LARP_SL_INPUT_IDLE_TRIM", "0"),
+            ("LARP_SL_INPUT_IDLE_TRIM", "1"),
             ("LARP_COMMIT_PRESSURE", "0"),
             ("LARP_COMMIT_PRESSURE", "1"),
             ("LARP_FG_PARKED_MVFG_TRIM", "0"),

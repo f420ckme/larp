@@ -1058,6 +1058,11 @@ pub fn plan(safe: bool, strict: bool, cache_dir: &Path, given: Given) -> Plan {
             why: "keep the ordinary Streamline UI ring lifetime",
         },
         Override {
+            var: "LARP_SL_INPUT_IDLE_TRIM",
+            value: "0".to_owned(),
+            why: "keep the ordinary Streamline input copy lifetime",
+        },
+        Override {
             var: "LARP_MVFG_SCALED_DEPTH_TRIM",
             value: "0".to_owned(),
             why: "keep the ordinary MVFG scaled depth scratch lifetime",
@@ -1380,6 +1385,7 @@ mod tests {
         assert_eq!(value(&plan, "LARP_FG_HUDLESS_LAZY"), Some("0"));
         assert_eq!(value(&plan, "LARP_DISPLAY_MODE"), Some("windowed"));
         assert_eq!(value(&plan, "LARP_SL_UI_IDLE_SPARES"), Some("0"));
+        assert_eq!(value(&plan, "LARP_SL_INPUT_IDLE_TRIM"), Some("0"));
         assert_eq!(
             value(&plan, "LARP_PIPELINE_CACHE_DIR"),
             Some(cache().join("safe-pipelines").to_string_lossy().as_ref())
@@ -1415,6 +1421,18 @@ mod tests {
         }
         let marker = plan(true, false, &cache(), Given::default()).from_previous_crash(false);
         assert_eq!(value(&marker, "LARP_LOCAL_SPARE_PRESSURE_TRIM"), Some("0"));
+    }
+
+    #[test]
+    fn safe_mode_forces_streamline_input_idle_trim_off() {
+        let normal = plan(false, false, &cache(), Given::default());
+        assert_eq!(value(&normal, "LARP_SL_INPUT_IDLE_TRIM"), None);
+        for (safe, strict) in [(true, false), (true, true), (false, true)] {
+            let mode = plan(safe, strict, &cache(), Given::default());
+            assert_eq!(value(&mode, "LARP_SL_INPUT_IDLE_TRIM"), Some("0"));
+        }
+        let marker = plan(true, false, &cache(), Given::default()).from_previous_crash(false);
+        assert_eq!(value(&marker, "LARP_SL_INPUT_IDLE_TRIM"), Some("0"));
     }
 
     #[test]
@@ -1618,6 +1636,7 @@ mod tests {
             "LARP_MVFG_HISTORY_MEMBER_REUSE=0",
             "LARP_FG_PICTURE_REUSE=0",
             "LARP_FG_HUDLESS_LAZY=0",
+            "LARP_SL_INPUT_IDLE_TRIM=0",
             "LARP_DISPLAY_MODE=windowed",
             "LARP_STAGING_CARD_CAP=0",
             "safe-pipelines",
