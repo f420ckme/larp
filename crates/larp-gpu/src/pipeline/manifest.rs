@@ -2031,6 +2031,7 @@ mod tests {
         for (key, value) in [
             ("LARP_PERF_OVERLAY", "mini"),
             ("LARP_PERF_OVERLAY", "medium"),
+            ("LARP_PERF_OVERLAY", "full"),
             ("LARP_PANEL_SCALE", "150"),
             ("LARP_PANEL_CORNER", "bottom-right"),
             ("LARP_PANEL_OPACITY", "0"),

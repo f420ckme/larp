@@ -3321,6 +3321,10 @@ fn midframe_default(queue_count: Option<u32>) -> bool {
 /// [`Presenting::anchor`]: the first generated picture the pacer waits for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Anchor {
+    /// Whether the swap chain took this picture, and whose the performance panel counts it as
+    /// ([`crate::overlay::steps::active_token`]): both as of its present.
+    accepted: bool,
+    overlay_token: Option<u32>,
     /// Our fence's value behind the picture.
     value: u64,
     /// The title's present: the times of the pictures that wait count from
@@ -3959,6 +3963,7 @@ impl Presenting {
     /// list of ours, with the planes over it, then presented. Returns `true`
     /// when `Present()` ran.
     fn show(&mut self, host: &Host, shown: Shown, mut reflex: Option<&mut Presentation<'_>>, from: PresentFrom) -> bool {
+        self.last_present_succeeded = false;
         let generated = matches!(&shown, Shown::Generated(_));
         let Some(pictures) = self.pictures.clone() else {
             return false;
@@ -4029,7 +4034,8 @@ impl Presenting {
             // (`ShownMeter::anchored`), where the pacer waits for that. One held
             // back is made before the pacer shows it.
             if !(shown == Shown::Generated(0) && pace_from_made() && matches!(from, PresentFrom::Title)) {
-                self.meter.shown(shown, 0, Instant::now());
+                let token = crate::overlay::steps::active_token();
+                self.meter.shown(shown, 0, Instant::now(), self.last_present_succeeded, token);
             }
         }
         ran
@@ -5511,10 +5517,12 @@ pub(crate) fn present(
     }
     let _zone = larp_tracy::zone!("frame generation: present");
     let Some(mut presenting) = switch(host, swap_chain, (window, format), target) else {
+        crate::overlay::steps::route(0);
         return false;
     };
     let (generator, each) = target;
     let Some(p) = presenting.as_mut() else {
+        crate::overlay::steps::route(0);
         disable_midframe();
         return false;
     };
@@ -5531,6 +5539,7 @@ pub(crate) fn present(
     p.catch_up(host);
     p.window = (window, format);
     TITLE_FRAMES.fetch_add(1, Relaxed);
+    p.meter.begun += 1;
     let now = Instant::now();
     if let Some(last) = p.last.replace(now) {
         p.step = now.duration_since(last);
@@ -6055,6 +6064,7 @@ pub(crate) fn present(
         // counting does not run on across the skipped frame.
         disable_midframe();
         crate::mvfg::skipped(&mut p.anew, &mut p.earlier);
+        crate::overlay::steps::route(generator.index() as u64 + 1);
         p.show(host, Shown::Kept, Some(reflex), PresentFrom::Title);
         return true;
     }
@@ -6093,11 +6103,13 @@ pub(crate) fn present(
         // The title's picture is in ours: shown from there, once.
         p.anew = true;
         p.earlier = None;
+        crate::overlay::steps::route(generator.index() as u64 + 1);
         p.show(host, Shown::Kept, Some(reflex), PresentFrom::Title);
         return true;
     }
     if let Some(proxy) = proxy.as_deref_mut().filter(|_| use_proxy) {
         disable_midframe();
+        crate::overlay::steps::route(0);
         let outcome = p.show_proxy(host, proxy, reflex);
         let trim = parked_mvfg_trim_on()
             && proxy_retirement_eligible(outcome, p.last_present_succeeded, ran);
@@ -6171,6 +6183,7 @@ pub(crate) fn present(
     // title's own at even steps of its frame time.
     let step = p.interval / (each + 1);
     let before = p.sent;
+    crate::overlay::steps::route(generator.index() as u64 + 1);
     // Not a frame Reflex follows: its present is marked in this call.
     let hold = (even_steps() && pace_from_made() && !reflex.follows())
         .then(|| hold_first(now, p.last_shown, p.made_in, step, anchor_wait_cap(p.interval, each)))
@@ -6194,8 +6207,15 @@ pub(crate) fn present(
     // The steps start when the card has made that picture (`pacer`), if
     // one was presented.
     p.let_go_of_anchor();
-    p.anchor = (pace_from_made() && (hold.is_some() || p.sent > before))
-        .then_some(Anchor { value: p.sent, since: now, sent, hold });
+    // (of a picture held back the pacer's own present says whether it was taken)
+    p.anchor = (pace_from_made() && (hold.is_some() || p.sent > before)).then_some(Anchor {
+        accepted: p.last_present_succeeded,
+        overlay_token: crate::overlay::steps::active_token(),
+        value: p.sent,
+        since: now,
+        sent,
+        hold,
+    });
     p.waiting = batch(now, step, each, hold);
     drop(presenting);
     wake_pacer();
@@ -6516,8 +6536,50 @@ fn pacer_wait_ms(remaining: Duration) -> Option<u32> {
 /// waits for is counted once, as shown `now`; none without an anchor, nor for
 /// a picture held back, which was not presented.
 fn let_go_of(anchor: &mut Option<Anchor>, meter: &mut ShownMeter, now: Instant) {
-    if anchor.take().is_some_and(|anchor| anchor.hold.is_none()) {
-        meter.shown(Shown::Generated(0), 0, now);
+    if let Some(anchor) = anchor.take().filter(|anchor| anchor.hold.is_none()) {
+        meter.shown(Shown::Generated(0), 0, now, anchor.accepted, anchor.overlay_token);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_step_over_a_frame_shown_elsewhere_is_not_one_pictures() {
+    let mut meter = ShownMeter::new();
+    // A generated picture and the title's own, of each frame.
+    for _ in 0..2 {
+        meter.begun += 1;
+        assert!(meter.follows());
+        assert!(meter.follows());
+    }
+    // A frame presented as it is, then one with its pictures again.
+    meter.begun += 2;
+    assert!(!meter.follows());
+    assert!(meter.follows());
+}
+
+/// The first generated picture is counted later than it was presented, by the pacer or by the
+/// title's next frame: what the swap chain said of it at its present is what counts.
+#[cfg(test)]
+#[test]
+fn a_refused_first_picture_ends_the_row_whoever_counts_it() {
+    let start = Instant::now();
+    let ms = Duration::from_millis;
+    let token = Some(9);
+    for by_the_pacer in [true, false] {
+        for accepted in [true, false] {
+            let mut meter = ShownMeter::new();
+            meter.shown(Shown::Kept, 0, start, true, token);
+            if by_the_pacer {
+                meter.anchored(true, start, ms(8), accepted, token);
+            } else {
+                let anchor = Anchor { accepted, overlay_token: token, value: 1, since: start, sent: start, hold: None };
+                let_go_of(&mut Some(anchor), &mut meter, start + ms(8));
+            }
+            // The pacing line has it as before; the row goes on only from a picture that was shown.
+            assert_eq!(meter.into_generated, [8_000]);
+            let next = meter.accepted.record(token, true, true, start + ms(17));
+            assert_eq!(next, accepted.then_some((9, 9_000)), "by the pacer: {by_the_pacer}");
+        }
     }
 }
 
@@ -6637,6 +6699,11 @@ fn armed_deadlines(
 struct ShownMeter {
     since: Instant,
     last: Option<Instant>,
+    /// The same pictures for the performance panel, which wants only those the swap chain took.
+    accepted: crate::overlay::steps::Accepted,
+    /// The title's frames begun since the picture shown last: with more than one, a frame went by
+    /// that was not shown from here (presented as it is, or by AMD's proxy).
+    begun: u32,
     /// Microseconds from the picture shown before, ending on a generated picture / on the
     /// title's own. Kept apart: short steps into one kind and long into the other are the
     /// uneven pacing players see (#1479, #607), which one list of all steps hides.
@@ -6665,6 +6732,8 @@ impl ShownMeter {
         ShownMeter {
             since: Instant::now(),
             last: None,
+            accepted: crate::overlay::steps::Accepted::default(),
+            begun: 0,
             into_generated: Vec::new(),
             into_kept: Vec::new(),
             skipped: 0,
@@ -6673,6 +6742,12 @@ impl ShownMeter {
             held: 0,
             on_card: Vec::new(),
         }
+    }
+
+    /// Whether the picture shown now is the very next one after the one shown last: only then is
+    /// the time between them one picture's, as the performance panel wants it.
+    fn follows(&mut self) -> bool {
+        std::mem::take(&mut self.begun) <= 1
     }
 
     /// The list that put `shown` into the window ended at `end` on the
@@ -6719,9 +6794,9 @@ impl ShownMeter {
     /// then (at the cap, when the wait gave up), not at its call. Taken at its call instead,
     /// it looks shown right after the title's picture before it, and the title's picture
     /// long after it, however evenly the screen shows them.
-    fn anchored(&mut self, made: bool, since: Instant, took: Duration) {
+    fn anchored(&mut self, made: bool, since: Instant, took: Duration, accepted: bool, token: Option<u32>) {
         self.waited(made, took);
-        self.shown(Shown::Generated(0), 0, since + took);
+        self.shown(Shown::Generated(0), 0, since + took, accepted, token);
     }
 
     /// The wait of [`Self::anchored`] for a picture held back: it is counted as shown when the
@@ -6740,8 +6815,12 @@ impl ShownMeter {
     }
 
     /// One picture shown at `now`, after `skipped` that were late and left out.
-    fn shown(&mut self, shown: Shown, skipped: u64, now: Instant) {
+    fn shown(&mut self, shown: Shown, skipped: u64, now: Instant, accepted: bool, token: Option<u32>) {
         self.skipped += skipped;
+        let follows = self.follows();
+        if let Some((token, us)) = self.accepted.record(token, accepted, follows, now) {
+            crate::overlay::steps::put(token, us);
+        }
         if let Some(before) = self.last.replace(now) {
             // A made time can fall before a late picture counted at its call: no panic, 0.
             let us = now.saturating_duration_since(before).as_micros().min(u128::from(u32::MAX)) as u32;
@@ -6867,15 +6946,15 @@ fn the_card_clock_steps_tell_even_pictures_from_pairs() {
 fn a_picture_let_go_of_is_counted_once() {
     let t = Instant::now();
     let mut meter = ShownMeter::new();
-    meter.shown(Shown::Kept, 0, t);
-    let mut anchor = Some(Anchor { value: 1, since: t, sent: t, hold: None });
+    meter.shown(Shown::Kept, 0, t, true, None);
+    let mut anchor = Some(Anchor { accepted: true, overlay_token: None, value: 1, since: t, sent: t, hold: None });
     let_go_of(&mut anchor, &mut meter, t + Duration::from_millis(5));
     assert_eq!((anchor, meter.into_generated.len()), (None, 1));
     // No anchor: nothing to count.
     let_go_of(&mut anchor, &mut meter, t + Duration::from_millis(9));
     assert_eq!(meter.into_generated.len(), 1);
     // A picture held back was never presented.
-    let mut anchor = Some(Anchor { value: 2, since: t, sent: t, hold: Some(Duration::from_millis(4)) });
+    let mut anchor = Some(Anchor { accepted: true, overlay_token: None, value: 2, since: t, sent: t, hold: Some(Duration::from_millis(4)) });
     let_go_of(&mut anchor, &mut meter, t + Duration::from_millis(9));
     assert_eq!((anchor, meter.into_generated.len()), (None, 1));
 }
@@ -6886,10 +6965,10 @@ fn a_held_picture_is_counted_when_it_is_shown() {
     let t = Instant::now();
     let at = |ms| t + Duration::from_millis(ms);
     let mut meter = ShownMeter::new();
-    meter.shown(Shown::Kept, 0, t);
+    meter.shown(Shown::Kept, 0, t, true, None);
     meter.held(true, Duration::from_millis(3));
     assert_eq!((meter.held, meter.made_after.len(), meter.into_generated.len()), (1, 1, 0));
-    meter.shown(Shown::Generated(0), 0, at(6));
+    meter.shown(Shown::Generated(0), 0, at(6), true, None);
     assert_eq!(meter.into_generated, [6_000]);
     assert!(meter.summary(Duration::from_secs(5)).unwrap().contains("; 1 first generated pictures held back"));
 }
@@ -7061,7 +7140,7 @@ fn shown_meter_tells_uneven_pacing_from_even() {
     let mut at = t;
     for i in 0..40 {
         at += Duration::from_micros(12_500);
-        even.shown(if i % 2 == 0 { Shown::Generated(0) } else { Shown::Kept }, 0, at);
+        even.shown(if i % 2 == 0 { Shown::Generated(0) } else { Shown::Kept }, 0, at, true, None);
     }
     let line = even.summary(ms(500)).unwrap();
     assert!(line.contains("median into a generated one 12.5 ms, into the title's 12.5 ms"), "{line}");
@@ -7071,9 +7150,9 @@ fn shown_meter_tells_uneven_pacing_from_even() {
     let mut at = t;
     for _ in 0..20 {
         at += ms(23);
-        uneven.shown(Shown::Kept, 0, at);
+        uneven.shown(Shown::Kept, 0, at, true, None);
         at += ms(2);
-        uneven.shown(Shown::Generated(0), 0, at);
+        uneven.shown(Shown::Generated(0), 0, at, true, None);
     }
     let line = uneven.summary(ms(500)).unwrap();
     assert!(line.contains("median into a generated one 2.0 ms, into the title's 23.0 ms"), "{line}");
@@ -7084,8 +7163,8 @@ fn shown_meter_tells_uneven_pacing_from_even() {
     made.since = t;
     let mut present = t;
     for _ in 0..20 {
-        made.anchored(true, present, ms(14));
-        made.shown(Shown::Kept, 0, present + ms(29));
+        made.anchored(true, present, ms(14), true, None);
+        made.shown(Shown::Kept, 0, present + ms(29), true, None);
         present += ms(30);
     }
     let line = made.summary(ms(600)).unwrap();
@@ -7096,11 +7175,11 @@ fn shown_meter_tells_uneven_pacing_from_even() {
     let mut all_capped = ShownMeter::new();
     all_capped.since = t;
     let mut at = t;
-    all_capped.shown(Shown::Kept, 0, at);
+    all_capped.shown(Shown::Kept, 0, at, true, None);
     for _ in 0..2 {
-        all_capped.anchored(false, at, ms(24));
+        all_capped.anchored(false, at, ms(24), true, None);
         at += ms(50);
-        all_capped.shown(Shown::Kept, 0, at);
+        all_capped.shown(Shown::Kept, 0, at, true, None);
     }
     let line = all_capped.summary(ms(100)).unwrap();
     assert!(line.contains("no completion median"), "{line}");
@@ -7109,16 +7188,16 @@ fn shown_meter_tells_uneven_pacing_from_even() {
     // One completion behind the median, one wait at the cap: the line names both counts.
     let mut mixed = ShownMeter::new();
     mixed.since = t;
-    mixed.shown(Shown::Kept, 0, t);
-    mixed.anchored(true, t, ms(14));
-    mixed.anchored(false, t + ms(50), ms(24));
-    mixed.shown(Shown::Kept, 0, t + ms(100));
+    mixed.shown(Shown::Kept, 0, t, true, None);
+    mixed.anchored(true, t, ms(14), true, None);
+    mixed.anchored(false, t + ms(50), ms(24), true, None);
+    mixed.shown(Shown::Kept, 0, t + ms(100), true, None);
     let line = mixed.summary(ms(100)).unwrap();
     assert!(line.contains("made 14.0 ms after the title's present (median of 1 completed waits), 1 of 2 waits"), "{line}");
     // Nothing generated: no line.
     let mut off = ShownMeter::new();
-    off.shown(Shown::Kept, 0, t + ms(16));
-    off.shown(Shown::Kept, 0, t + ms(33));
+    off.shown(Shown::Kept, 0, t + ms(16), true, None);
+    off.shown(Shown::Kept, 0, t + ms(33), true, None);
     assert!(off.summary(ms(33)).is_none());
     // Percentiles without sorting.
     let mut v = vec![5000, 1000, 3000, 2000, 4000];
@@ -7185,7 +7264,7 @@ fn pacer() {
             if made || took >= wait_limit {
                 p.anchor = None;
                 match anchor.hold {
-                    None => p.meter.anchored(made, since, took),
+                    None => p.meter.anchored(made, since, took, anchor.accepted, anchor.overlay_token),
                     Some(_) => p.meter.held(made, took),
                 }
                 let step = p.interval / (each + 1);
@@ -8849,7 +8928,7 @@ mod midframe_tests {
         let us = Duration::from_micros;
         let step = us(16_000);
         let present = Instant::now();
-        let anchor = Anchor { value: 7, since: present, sent: present + us(6_500), hold: None };
+        let anchor = Anchor { accepted: true, overlay_token: None, value: 7, since: present, sent: present + us(6_500), hold: None };
         let made_at = us(7_500);
         let kept = |waiting: &VecDeque<(Instant, Shown)>| waiting.back().unwrap().0.duration_since(present);
         let waits = || VecDeque::from([(present + step, Shown::Kept)]);
@@ -8897,7 +8976,7 @@ mod midframe_tests {
         let us = Duration::from_micros;
         let step = us(16_000);
         let present = Instant::now();
-        let anchor = Anchor { value: 7, since: present, sent: present + us(6_500), hold: None };
+        let anchor = Anchor { accepted: true, overlay_token: None, value: 7, since: present, sent: present + us(6_500), hold: None };
 
         // The batch crosses 8 ms after the picture was sent, not made yet.
         assert_eq!(crossing(Some((false, us(8_000))), step), Crossing::Inject);
@@ -8916,10 +8995,10 @@ mod midframe_tests {
         assert_eq!(mid.target_for_present(100), 100);
 
         // A picture sent with no preparation: both times are the same.
-        let at_once = Anchor { value: 8, since: present, sent: present, hold: None };
+        let at_once = Anchor { accepted: true, overlay_token: None, value: 8, since: present, sent: present, hold: None };
         assert_eq!(queue_time(us(3_000), &at_once), us(3_000));
         // A clock read out of order never underflows.
-        let odd = Anchor { value: 9, since: present + us(5), sent: present, hold: None };
+        let odd = Anchor { accepted: true, overlay_token: None, value: 9, since: present + us(5), sent: present, hold: None };
         assert_eq!(queue_time(us(3_000), &odd), us(3_000));
         assert_eq!(queue_time(us(1_000), &anchor), Duration::ZERO);
     }

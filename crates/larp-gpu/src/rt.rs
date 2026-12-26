@@ -2503,6 +2503,14 @@ const H_DISPATCHES: usize = 3;
 const H_NONE_SHOWN: usize = 4;
 static H: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
+/// How often so far a dispatch of the title's was given a structure to trace rays in: a view of a
+/// host top level or its walks for a listed program ([`P`]), or the heap's structures ([`H`]).
+/// (A diagnostics build's reports begin the counts anew.)
+pub(crate) fn traced() -> u64 {
+    let listed: u64 = P.iter().flat_map(|p| [&p[P_BOUND_HOST], &p[P_WALKS_BOUND]]).map(|n| n.load(Ordering::Relaxed)).sum();
+    listed + H[H_DISPATCHES].load(Ordering::Relaxed)
+}
+
 /// Makes the host slot at `at` for the title slot `handle`, which holds a structure view of the
 /// top level at `title`: a structure view of the newest top level built there, else of our empty
 /// one. What the slot keeps; `None` before [`Ready`] is made (the slot is made null, and made

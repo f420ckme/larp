@@ -4782,7 +4782,9 @@ fn worked() -> u64 {
 /// The thread that holds the submission lock stood waiting for the card
 /// from `since` until now ([`CARD_CLOCK_US`]).
 fn stood(since: std::time::Instant) {
-    CARD_CLOCK_US[2].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+    let us = since.elapsed().as_micros() as u64;
+    CARD_CLOCK_US[2].fetch_add(us, Ordering::Relaxed);
+    crate::overlay::waits::waited(us);
 }
 
 /// What [`CARD_CLOCK_US`] is measured with.
@@ -24485,8 +24487,10 @@ impl Host {
             let call = || {
                 #[cfg(feature = "diagnostics")]
                 let started = std::time::Instant::now();
+                let waited = crate::overlay::waits::wait();
                 // SAFETY: valid swap chain created on `self.queues[GRAPHICS]`.
                 let hr = unsafe { swap_chain.Present(0, flags) };
+                drop(waited);
                 #[cfg(feature = "diagnostics")]
                 { dxgi = started.elapsed(); }
                 hr
@@ -31599,7 +31603,7 @@ impl Meter {
             [cpu, gpu, copy_ms, copy_mb, back_ms, back_mb, draws, dropped, indirect],
             busy,
         );
-        crate::overlay::perf::second(busy, copy_mb);
+        crate::overlay::perf::second(busy, copy_mb, frames, ms);
         crate::hostmem::second();
         crate::sessionwatch::second(elapsed.as_secs_f64(), fps, gpu, draws);
         crate::placedrt::second();
@@ -36438,6 +36442,11 @@ impl Host {
             p.meter.frame(p.hwnd, fsr_chain);
             return Some(false);
         }
+        if streamline {
+            // (It says only how many it shows. A frame that just steps aside from our own frame
+            // generation leaves the times of the others as they are.)
+            crate::overlay::steps::route(0);
+        }
         if let Some(proxy) = p.fsr_proxy.as_mut() {
             proxy.disable(p.swap_chain.as_raw());
         }
@@ -36653,7 +36662,9 @@ impl Host {
                     let flags = present_flags(p.tearing);
                     present_succeeded = presented(self.warm_pipeline_release.present(|| reflex.present(|| {
                         let started = crate::cardzones::times().then(std::time::Instant::now);
+                        let waited = crate::overlay::waits::wait();
                         let hr = p.swap_chain.Present(0, flags);
+                        drop(waited);
                         present_took = started.map(|started| started.elapsed());
                         hr
                     })));
