@@ -19,7 +19,7 @@
 //!   container's `#hash`.
 //!
 //! - Rules by the program's own hash ([`Rule`], [`WHOLE`], [`IDLE_LDS_READS`], and the
-//!   lowering lists [`ALIKE`], [`HALF_WAVE_LDS`], [`BATCHED_LANE_READS`], [`COUNTED_VIEWS`],
+//!   lowering lists [`LIFTED_LIMITS`], [`ALIKE`], [`HALF_WAVE_LDS`], [`BATCHED_LANE_READS`], [`COUNTED_VIEWS`],
 //!   [`CHOSEN_SAMPLERS`], [`OWN_BARRIERS`], [`ORDERED_VIEWS`], [`EXCHANGED_ADDS`],
 //!   [`BOUNDED_SCALAR_READS`], [`ROUNDED_POINT_SAMPLES`], [`FENCED_MEETINGS`], [`STRIPPED_GONE`]): a
 //!   form chosen for the program in `emit`, or a lowering detail ([`rule_of`], [`idle_lds_reads`],
@@ -443,6 +443,19 @@ const ROUNDED_POINT_SAMPLES: &[u64] = include!("by_hash/rounded_point_samples.rs
 /// waits that have no host form of their own. Which programs: with the entries.
 const FENCED_MEETINGS: &[u64] = include!("by_hash/fenced_meetings.rs");
 
+/// A limit a program keeps by one compare (true: within it), so that whatever is over it is left
+/// out: the compare is taken as true, and the compares behind it have fixed results for what it
+/// was false for. Each by the byte offset of its vector compare.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct LiftedLimit {
+    pub limit: usize,
+    pub over: &'static [(usize, bool)],
+}
+
+/// Programs whose limit is lifted (`lower::Lower::lift_limit`). What each leaves out, and what the
+/// fixed results do with it: with the entries.
+const LIFTED_LIMITS: &[(u64, LiftedLimit)] = include!("by_hash/lifted_limits.rs");
+
 /// Programs whose tables' buffer views are read through the tables' lists whatever
 /// `LARP_PROMOTE_SRVS` asks (`lower::Lower::plan_promoted`): the two compute programs of the
 /// sun's tile classification (its depth pass and the classifier). With table views bound
@@ -499,6 +512,8 @@ pub(super) struct Lowering {
     /// Table view containing an unsigned image UAV accessed as bitcast floats:
     /// user-data index and table dword.
     pub uint_image: Option<(u8, u32)>,
+    /// [`LIFTED_LIMITS`].
+    pub lifted_limit: Option<LiftedLimit>,
 }
 
 #[cfg(test)]
@@ -560,6 +575,7 @@ fn lowering_of_with_classifier_uint(h: u64, classifier_uint: bool) -> Lowering {
             0x2dc300328b06cea3 => Some((4, 8)),
             _ => None,
         },
+        lifted_limit: LIFTED_LIMITS.iter().find(|e| e.0 == h).map(|e| e.1),
     }
 }
 
@@ -580,6 +596,7 @@ thread_local! {
             fenced_meetings: false,
             uint_buffer: None,
             uint_image: None,
+            lifted_limit: None,
         }) };
 }
 
@@ -950,6 +967,7 @@ fn feed_static(h: u64, r: Rules, f: &mut Feed, log: &mut dyn FnMut(u64)) -> (boo
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
             bounded_scalar_reads, rounded_points, fenced_meetings, uint_buffer, uint_image,
+            lifted_limit,
         } = l;
         tag(f, 4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -986,6 +1004,14 @@ fn feed_static(h: u64, r: Rules, f: &mut Feed, log: &mut dyn FnMut(u64)) -> (boo
             f.u64(12);
             f.u64(u64::from(user_data));
             f.u32(dword);
+        }
+        if let Some(LiftedLimit { limit, over }) = lifted_limit {
+            f.u64(14);
+            f.usize(limit);
+            f.list(over, |f, &(at, is)| {
+                f.usize(at);
+                f.bool(is);
+            });
         }
         any = true;
     }
@@ -1164,6 +1190,20 @@ mod page_boundary_fixture;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The one program [`LIFTED_LIMITS`] names gets its entry in its lowering details, the
+    /// compares in the order of the code, and a program it does not name gets none.
+    #[test]
+    fn lifted_limits_reach_the_lowering() {
+        let hashes: Vec<u64> = LIFTED_LIMITS.iter().map(|e| e.0).collect();
+        assert_eq!(hashes, [0x2620_6188_6907_2a85]);
+        for &(h, lifted) in LIFTED_LIMITS {
+            assert_eq!(lowering_of(h).lifted_limit, Some(lifted), "{h:016x}");
+            assert!(lifted.over.first().is_some_and(|e| e.0 > lifted.limit), "{h:016x}");
+            assert!(lifted.over.is_sorted_by(|a, b| a.0 < b.0), "{h:016x}");
+        }
+        assert_eq!(lowering_of(LIFTED_LIMITS[0].0 ^ 1).lifted_limit, None);
+    }
 
     #[test]
     fn classifier_uint_switch_uses_shared_switch_words() {

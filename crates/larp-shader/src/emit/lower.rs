@@ -2770,6 +2770,9 @@ struct Lower<'a> {
     abort: Option<usize>,
     /// What is overridden for this one program ([`super::by_hash`]).
     rules: super::by_hash::Rules,
+    /// The limit lifted in this program ([`lifted_limit`]), and what its compare found.
+    lifted_limit: Option<super::by_hash::LiftedLimit>,
+    within_limit: Option<V>,
     /// IR blocks in which the lowering put a group barrier.
     meets: Vec<usize>,
     /// The branches a stripped form left out ([`crate::ir::left`]): where the console's
@@ -3085,6 +3088,40 @@ pub(super) fn lane_regions(st: &Structured) -> Option<Vec<(usize, Vec<bool>)>> {
 
 fn is_lane_branch(st: &Structured, b: usize, when: Bool) -> bool {
     !st.wide.contains(&b) && st.bools.support(when).iter().any(|a| !matches!(a, Atom::Uniform(_)))
+}
+
+/// The limit `by_hash::LIFTED_LIMITS` lifts in `p`, if its compares are where the entry has them:
+/// the limit's once, and each other only behind it, on every path, so that what the limit's
+/// found is a value there. Otherwise none is lifted and the program is as the title has it.
+fn lifted_limit(p: &Program) -> Option<super::by_hash::LiftedLimit> {
+    let lifted = super::by_hash::current_lowering().lifted_limit?;
+    let compares = |offset: usize| -> Vec<(usize, usize)> {
+        let sites = |b: usize| (0..p.blocks[b].insts.len()).map(move |i| (b, i));
+        (0..p.blocks.len())
+            .flat_map(sites)
+            .filter(|&(b, i)| {
+                let inst = &p.blocks[b].insts[i];
+                inst.machine.offset == offset && inst.name().starts_with("v_cmp")
+            })
+            .collect()
+    };
+    let [(home, first)] = compares(lifted.limit)[..] else {
+        return None;
+    };
+    // The blocks a path from the entry reaches without the limit's compare.
+    let mut around = vec![false; p.blocks.len()];
+    let mut next = vec![0];
+    while let Some(b) = next.pop() {
+        if b != home && !std::mem::replace(&mut around[b], true) {
+            next.extend(p.blocks[b].exit.successors());
+        }
+    }
+    let behind = |(b, i): (usize, usize)| if b == home { i > first } else { !around[b] };
+    let all_behind = lifted.over.iter().all(|&(offset, _)| {
+        let sites = compares(offset);
+        !sites.is_empty() && sites.into_iter().all(behind)
+    });
+    all_behind.then_some(lifted)
 }
 
 /// The post-dominators of the blocks of a control-flow graph given by each block's successors:
@@ -9552,6 +9589,8 @@ impl<'a> Lower<'a> {
             folded: None,
             abort: None,
             rules: super::by_hash::current(),
+            lifted_limit: lifted_limit(p),
+            within_limit: None,
             meets: Vec::new(),
             every: &fixed.every,
             quad_live: HashMap::new(),
@@ -22247,8 +22286,29 @@ impl<'a> Lower<'a> {
             }
             _ => return Err(inst.name()),
         };
+        let r = self.lift_limit(inst, r);
         self.lane_bits_for(inst, r);
         Ok(())
+    }
+
+    /// The result `r` of the compare `inst`, or what the program's lifted limit makes of it:
+    /// true for the limit's own compare, and for one behind it the fixed result where the limit
+    /// did not hold.
+    fn lift_limit(&mut self, inst: &Inst, r: V) -> V {
+        let Some(lifted) = self.lifted_limit else {
+            return r;
+        };
+        let at = inst.machine.offset;
+        if at == lifted.limit {
+            self.within_limit = Some(r);
+            return self.s.m.bool(true);
+        }
+        let over = lifted.over.iter().find(|e| e.0 == at);
+        let (Some(&(_, over)), Some(within)) = (over, self.within_limit) else {
+            return r;
+        };
+        let over = self.s.m.bool(over);
+        self.s.m.select(self.cur, within, r, over)
     }
 
     fn lane(&mut self, inst: &Inst, value: Option<bool>) {
