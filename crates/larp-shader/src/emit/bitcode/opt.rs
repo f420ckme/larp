@@ -66,6 +66,7 @@ mod closing_count;
 #[path = "d2.rs"]
 mod d2;
 mod count_test;
+mod even_meetings;
 mod guarded_facts;
 mod meetings;
 mod road;

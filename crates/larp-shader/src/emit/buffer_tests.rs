@@ -4748,6 +4748,59 @@ pub(super) mod gpu {
         body
     }
 
+    /// A group of four console waves of which the first alone takes a branch, shares lane masks
+    /// between its halves in there and writes a word every thread reads behind the group's
+    /// barrier. The other waves jump over what is inside; they read that word only where they go
+    /// to the waits in there too. The program with the waits left where some waves never come
+    /// is only translated: such a group can stop a card.
+    #[test]
+    fn waves_that_jump_over_group_waits_still_meet_the_others_at_the_barrier() {
+        use super::super::shader::{TEST_UNEVEN_MEETINGS, WAITS_APART};
+
+        if larp_core::agility::tests_lack_shader_model_6_6() {
+            return;
+        }
+        let _lock = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let sop1 = |op: u32, dst: u32, src: u32| 0xBE80_0000 | dst << 16 | op << 8 | src;
+        let below = |k: u32| 0x7C00_0000 | 0xC4 << 17 | (128 + k); // v_cmp_gt_u32 vcc, k, v0
+        let write = [0xD834_0000, 0x0000_0706]; // ds_write_b32 v6, v7
+        let mut inside = Vec::new();
+        for k in [40, 48, 56] {
+            inside.extend([below(k), sop1(0x10, 17, VCC_LO)]); // s_bcnt1_i32_b64 s17, vcc
+        }
+        inside.push(vop1(0x001, 7, 17)); // v_mov_b32 v7, s17
+        inside.extend(write);
+        let mut body = vec![vop1(0x001, 6, 128), vop1(0x001, 7, 135)]; // v6 = 0, v7 = 7
+        body.extend(write);
+        body.extend([S_BARRIER, below(64), sop1(0x10, 16, VCC_LO), s_cmp_eq_0(16)]);
+        body.push(s_cbranch_scc1(inside.len() as u32));
+        body.extend(inside);
+        body.extend([S_BARRIER, 0xD8D8_0000, 0x0800_0006, 0xBF8C_C07F]); // ds_read_b32 v8, v6
+        body.push(0x340C_0082); // v_lshlrev_b32 v6, 2, v0
+        let mut store = mubuf(0x1C, 8, 6, 8, false, 4); // at 4 + 4 * the thread's number
+        store[0] |= 1 << 12;
+        body.extend(store);
+        let was = lower::TEST_HOST_WAVE32.replace(Some(true));
+        let [even, uneven] = [false, true].map(|uneven| {
+            crate::scope::with_cell(&TEST_UNEVEN_MEETINGS, uneven, || {
+                let io = test_cs_io([256, 1, 1]);
+                let shader = build_cs_full(&body, false, io, true, false, None, 256, (|_| {}, |_| {}));
+                (shader, WAITS_APART.get())
+            })
+        });
+        lower::TEST_HOST_WAVE32.set(was);
+        assert_ne!(uneven.1, 0, "the lowering's waits stand in one way of the branch");
+        assert_eq!(even.1, 0, "waits only some of the waves reach");
+        let hosts = wave_hosts(32);
+        if hosts.is_empty() {
+            eprintln!("skipped: no card with waves of 32 lanes");
+        }
+        for (adapter, host) in hosts {
+            let read = run_words(&host, &even.0, [0; 4], 257).expect(&adapter);
+            assert_eq!(read[1..], [56; 256], "{adapter}");
+        }
+    }
+
     /// [`three_rings_and_an_scc_skip`]: the guess is dropped, its round made again without
     /// it, and the widening goes on as it would have: a round more, the same translation.
     #[test]

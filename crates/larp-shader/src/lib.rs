@@ -91,6 +91,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/bitcode/d2.rs"),
         include_str!("emit/bitcode/opt.rs"),
         include_str!("emit/bitcode/opt/count_test.rs"),
+        include_str!("emit/bitcode/opt/even_meetings.rs"),
         include_str!("emit/bitcode/opt/guarded_facts.rs"),
         include_str!("emit/bitcode/opt/meetings.rs"),
         include_str!("emit/bitcode/opt/road.rs"),
