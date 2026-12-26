@@ -464,6 +464,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_DSTORAGE_BARRIER_PRIO",
     "LARP_DSTORAGE_POLL_WAIT",
     "LARP_DSTORAGE_RESOURCE_RETRY",
+    "LARP_DSTORAGE_DIRECT",
     "LARP_REA_SCHED",
     // The events the title's own jobs wait on.
     "LARP_WAIT_EVENTS",
@@ -1829,6 +1830,8 @@ mod tests {
             ("LARP_DSTORAGE_POLL_WAIT", "1"),
             ("LARP_TITLE_PRIORITY_MIN", "-1"),
             ("LARP_DSTORAGE_RESOURCE_RETRY", "1"),
+            ("LARP_DSTORAGE_DIRECT", "0"),
+            ("LARP_DSTORAGE_DIRECT", "1"),
             ("LARP_OPT_RECORD_PRIORITY", "1"),
             ("LARP_OPT_RECORD_PRIORITY", "ab"),
             ("LARP_OPT_RECORD_PRIORITY", "0"),
