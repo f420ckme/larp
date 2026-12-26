@@ -326,6 +326,8 @@
     "overlay.analog_triggers.keys": "حرکت چپ / راست: ماشهٔ چپ. D-pad بالا / پایین: ماشهٔ راست.",
     "overlay.compiling_pipelines": "در حال کامپایل پایپ‌لاین‌ها",
     "overlay.loading_pipelines": "در حال بارگذاری پایپ‌لاین‌های ذخیره‌شده",
+    "overlay.time_left": "حدود {0} دقیقه مانده",
+    "overlay.time_left_short": "کمتر از یک دقیقه مانده",
     "perf.01pct_low": "کمینهٔ ۰٫۱٪",
     "perf.1pct_low": "کمینهٔ ۱٪",
     "perf.budget_left": "سهم حافظهٔ باقی‌مانده",

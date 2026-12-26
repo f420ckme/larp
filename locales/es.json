@@ -591,6 +591,8 @@
         "overlay.pipelines_loaded": "Cargadas",
         "overlay.pipelines_skipped": "Omitidas",
         "overlay.pipelines_new": "Nuevas",
+        "overlay.time_left": "quedan unos {0} min",
+        "overlay.time_left_short": "queda menos de un minuto",
         "perf.01pct_low": "0,1% mín.",
         "perf.1pct_low": "1% mín.",
         "perf.budget_left": "Presupuesto libre",

@@ -587,6 +587,8 @@
     "overlay.pipelines_loaded": "Загружено",
     "overlay.pipelines_skipped": "Пропущено",
     "overlay.pipelines_new": "Новые",
+    "overlay.time_left": "осталось около {0} мин",
+    "overlay.time_left_short": "осталось меньше минуты",
     "perf.01pct_low": "0.1% low",
     "perf.1pct_low": "1% low",
     "perf.budget_left": "Остаток бюджета",

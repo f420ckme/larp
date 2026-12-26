@@ -592,6 +592,8 @@
         "overlay.pipelines_loaded": "已載入",
         "overlay.pipelines_skipped": "已略過",
         "overlay.pipelines_new": "新建",
+        "overlay.time_left": "大約還需 {0} 分鐘",
+        "overlay.time_left_short": "還需不到 1 分鐘",
         "perf.01pct_low": "0.1% 低幀",
         "perf.1pct_low": "1% 低幀",
         "perf.budget_left": "剩餘視訊記憶體預算",

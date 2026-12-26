@@ -74,6 +74,7 @@ const NON_DESCRIPTOR_MODULES: &[(&str, &str)] = &[
     ("texheap", "texture allocation heap manager"),
     ("texlevels", "diagnostics-only texture mip level tracking"),
     ("texture", "texture resource creation and view formatting helpers"),
+    ("timeleft", "the estimate in the progress panel; no pipeline description"),
     ("twinsides", "which copies between a depth texture and its colour twin a list may leave out; runtime copies only, not PSO descriptions"),
     ("unwritten", "whether indirect calls are bounded at runtime while a compute program is missing; no pipeline description"),
     ("vmcalls", "console VM/guest ABI helper wrappers"),

@@ -590,6 +590,8 @@
         "overlay.pipelines_loaded": "Loaded",
         "overlay.pipelines_skipped": "Skipped",
         "overlay.pipelines_new": "New",
+        "overlay.time_left": "about {0} min left",
+        "overlay.time_left_short": "less than a minute left",
         "perf.01pct_low": "0.1% low",
         "perf.1pct_low": "1% low",
         "perf.budget_left": "Budget left",

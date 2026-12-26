@@ -590,6 +590,8 @@
         "overlay.pipelines_loaded": "Caricate",
         "overlay.pipelines_skipped": "Saltate",
         "overlay.pipelines_new": "Nuove",
+        "overlay.time_left": "ancora circa {0} min",
+        "overlay.time_left_short": "ancora meno di un minuto",
         "perf.01pct_low": "0,1% peggiore",
         "perf.1pct_low": "1% peggiore",
         "perf.budget_left": "Budget residuo",
