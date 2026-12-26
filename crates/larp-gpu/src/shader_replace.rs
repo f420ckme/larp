@@ -51,7 +51,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use larp_shader::emit::sites::{RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_RTAS, USER_RTAS, is_rtas_slot};
 use larp_shader::emit::{
     HostShader, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, StaticSampler, USER_DATA_SPACE,
-    USER_GROUP_BASE, UserData,
+    USER_GROUP_BASE, USER_ZERO, UserData,
 };
 use larp_shader::{Container, DxilProgram, FourCC, HwStage, NativeProgram, ResourceType, RootType, ShaderKind};
 
@@ -364,6 +364,29 @@ const WAVE32_ONLY_COMPUTE: &[&str] = &[
 // (Windows AMD default or explicit override), because these pixel replacements
 // index table-backed handles without `WaveReadLaneFirst` scalarization.
 const HEAP_FIRST_LANE_FALLBACK_PIXEL: &[&str] = &["19acd330dacc8f32", "6539386abadf88c7"];
+
+/// The graphics replacements that add the host's zero ([`USER_ZERO`]) to their user-data rows, each
+/// with the dword its code reads the zero from: the first past the console layout's own, where the
+/// translation has it on an NVIDIA card. No other card's translation asks for the zero, so
+/// [`with_zero`] declares it there. Without it the code reads past its root constants, takes
+/// what lies there for the row its descriptor tables are in, and draws garbage. Kept equal to the
+/// sources by `apps/larp/tests/shader_sources.rs`.
+const ZERO_WORDS: &[(&str, u32)] = &[
+    ("19acd330dacc8f32", 17),
+    ("4f4ec7b16673362f", 10),
+    ("6539386abadf88c7", 17),
+];
+
+/// Every replacement that adds the host's zero to its rows, with the dword it reads it from, sorted
+/// (for the source check in `apps/larp/tests/shader_sources.rs`).
+pub fn zero_words() -> &'static [(&'static str, u32)] {
+    ZERO_WORDS
+}
+
+/// The dword replacement `hash` reads the host's zero from, if it does ([`ZERO_WORDS`]).
+fn zero_word(hash: &str) -> Option<u32> {
+    ZERO_WORDS.iter().find(|z| z.0 == hash).map(|z| z.1)
+}
 
 fn wave_profile_allowed(hash: &str, stage: &str, host_wave32: bool) -> bool {
     host_wave32 || stage != "compute" || !WAVE32_ONLY_COMPUTE.contains(&hash)
@@ -1626,6 +1649,29 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
     Ok(with)
 }
 
+/// `host` with the host's zero ([`USER_ZERO`]) at user-data dword `word`, where a replacement reads
+/// it ([`zero_word`]; none: `host` as it is), as the translation for an NVIDIA card has it. Why not,
+/// where the translation keeps something else there.
+fn with_zero(mut host: HostShader, word: Option<u32>) -> Result<HostShader, String> {
+    let Some(index) = word else { return Ok(host) };
+    let zero = RootType::Other(USER_ZERO);
+    match host.user_data.iter().find(|u| u.index == index) {
+        Some(u) if u.root == zero => {}
+        Some(u) => {
+            return Err(format!(
+                "it reads the host's zero at user-data dword {index}, where the translation has {:?}, root parameter \
+                 {} dword {}",
+                u.root, u.slot, u.dword
+            ));
+        }
+        None => {
+            host.user_data.push(UserData { index, slot: 0, root: zero, dword: 0 });
+            host.user_data.sort_by_key(|u| u.index);
+        }
+    }
+    Ok(host)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NvidiaShadowPolicy {
     UseO3,
@@ -1705,7 +1751,8 @@ fn initialized_nvidia_shadow_info<T>(
 
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
-/// declares added to the interface. The file's path when it did.
+/// declares and the zero its rows add ([`ZERO_WORDS`]) added to the
+/// interface. The file's path when it did.
 ///
 /// `console_layout`: whether `host` was translated with its user data at the
 /// console layout's places (`larp_shader::emit::with_console_layout`), where
@@ -1810,7 +1857,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader, console_layout: boo
         );
         return None;
     }
-    let mut with = match with_views(host, &file.views) {
+    let mut with = match with_views(host, &file.views).and_then(|with| with_zero(with, zero_word(hash))) {
         Ok(with) => with,
         Err(why) => {
             REFUSED.fetch_add(1, Relaxed);
@@ -2207,8 +2254,74 @@ fn check_selected_folder(
 mod tests {
     use super::{File, NvidiaShadowPolicy, attach_variants_with, counters_wanted, nvidia_shadow_policy, o3_for_heap};
 
+    use larp_shader::RootType;
+    use larp_shader::emit::{HostShader, USER_MEMORY_BASE, USER_ZERO, UserData};
     use std::collections::{HashMap, HashSet};
     use std::path::{Path, PathBuf};
+
+    fn word(index: u32, slot: u8, root: RootType, dword: u32) -> UserData {
+        UserData { index, slot, root, dword }
+    }
+
+    /// A pixel program's interface that lists `user_data` and nothing else.
+    fn pixel_host(user_data: &[UserData]) -> HostShader {
+        HostShader {
+            stage: larp_shader::HwStage::Ps,
+            dxil: Vec::new(),
+            user_data: user_data.to_vec(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+            promoted_srvs: Vec::new(),
+        }
+    }
+
+    /// A graphics replacement whose rows add the host's zero finds it at the dword its code reads on
+    /// every card. Only an NVIDIA card's translation asks for it; on another card the code would
+    /// read past its root constants.
+    #[test]
+    fn the_zero_a_replacement_adds_to_its_rows_is_declared_on_every_card() {
+        // What the translations read, as `shader replaced` lists it on an Intel or AMD card.
+        let material = [
+            word(8, 0, RootType::Table, 0),
+            word(9, 1, RootType::Table, 0),
+            word(10, 2, RootType::Table, 0),
+            word(14, 4, RootType::Constants, 1),
+        ];
+        let cubic = [word(8, 0, RootType::Table, 0), word(9, 1, RootType::Table, 0)];
+        for (hash, own, index, dwords) in [
+            ("6539386abadf88c7", &material[..], 17, 20),
+            ("19acd330dacc8f32", &material[..], 17, 20),
+            ("4f4ec7b16673362f", &cubic[..], 10, 12),
+        ] {
+            let zero = word(index, 0, RootType::Other(USER_ZERO), 0);
+            let nvidia: Vec<UserData> = own.iter().copied().chain([zero]).collect();
+            for (card, user_data) in [("NVIDIA", &nvidia[..]), ("another", own)] {
+                let with = super::with_zero(pixel_host(user_data), super::zero_word(hash)).unwrap();
+                assert_eq!(with.user_data, nvidia, "{hash} on {card} card");
+                assert_eq!(with.user_data_dwords(), dwords, "{hash} on {card} card");
+            }
+        }
+        assert_eq!(super::zero_word("7c649c422f6208e4"), None);
+        assert_eq!(super::with_zero(pixel_host(&cubic), None).unwrap().user_data, cubic);
+    }
+
+    /// Another word where a replacement reads the zero: the code would add it to its rows.
+    #[test]
+    fn a_replacement_is_refused_where_another_word_stands_for_its_zero() {
+        for &(hash, index) in super::zero_words() {
+            let taken = [word(8, 0, RootType::Table, 0), word(index, 0, RootType::Other(USER_MEMORY_BASE), 0)];
+            assert!(super::with_zero(pixel_host(&taken), Some(index)).is_err(), "{hash}");
+        }
+    }
 
     #[test]
     fn final_gather_compute_requires_wave32() {
