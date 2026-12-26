@@ -840,16 +840,27 @@ impl Holder {
         )
     }
 
-    /// Says so, the first [`HOLDERS_SAID`] times.
+    /// Says so, as often as [`Holder::told`] allows.
     fn say(&self) {
-        static SAID: AtomicU32 = AtomicU32::new(0);
-        if SAID.fetch_add(1, Relaxed) < HOLDERS_SAID {
+        static SAID: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+        if self.told(&SAID) {
             tracing::warn!("lists: {}", self.words(WAITING_BYTES.load(Relaxed)));
         }
     }
+
+    /// Whether this one is told of: the first [`GIVEN_UP_SAID`] that are given up,
+    /// and the first [`STAYS_SAID`] that stay. Counted apart: one that stays holds
+    /// all that is let go of after it, and is not to go unsaid because of those
+    /// that hold nothing any more.
+    fn told(&self, said: &[AtomicU32; 2]) -> bool {
+        let most = if self.given_up { GIVEN_UP_SAID } else { STAYS_SAID };
+        said[usize::from(self.given_up)].fetch_add(1, Relaxed) < most
+    }
 }
 
-const HOLDERS_SAID: u32 = 16;
+const GIVEN_UP_SAID: u32 = 16;
+/// (Each is told of at [`LONG`] at the earliest, then at twice the age.)
+const STAYS_SAID: u32 = 64;
 
 /// The bytes of [`Waiting`] there are.
 static WAITING_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -3397,6 +3408,25 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// However many lists were given up before, one that stays and holds all that
+    /// is let go of is told of, and the other way round.
+    #[test]
+    fn a_list_that_stays_is_told_of_after_many_were_given_up() {
+        let holder = |given_up| Holder {
+            whose: Whose::Draws,
+            stands: if given_up { Stands::Closed(At { ms: 0, frame: 0 }) } else { Stands::Open },
+            given_up,
+            age: LONG,
+            lists: 1,
+            waiting: 1,
+        };
+        let said = [const { AtomicU32::new(0) }; 2];
+        let told = |given_up, times: u32| (0..times).filter(|_| holder(given_up).told(&said)).count() as u32;
+        assert_eq!(told(true, 1_000), GIVEN_UP_SAID);
+        assert_eq!(told(false, 1_000), STAYS_SAID);
+        assert_eq!((told(true, 1), told(false, 1)), (0, 0));
+    }
 
     #[test]
     fn a_texture_change_leaves_the_finds_count_only_where_asked() {
