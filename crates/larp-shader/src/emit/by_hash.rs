@@ -21,7 +21,7 @@
 //! - Rules by the program's own hash ([`Rule`], [`WHOLE`], [`IDLE_LDS_READS`], and the
 //!   lowering lists [`LIFTED_LIMITS`], [`ALIKE`], [`HALF_WAVE_LDS`], [`BATCHED_LANE_READS`], [`COUNTED_VIEWS`],
 //!   [`CHOSEN_SAMPLERS`], [`OWN_BARRIERS`], [`ORDERED_VIEWS`], [`EXCHANGED_ADDS`],
-//!   [`BOUNDED_SCALAR_READS`], [`ROUNDED_POINT_SAMPLES`], [`FENCED_MEETINGS`], [`STRIPPED_GONE`]): a
+//!   [`CUBE_ARRAYS`], [`BOUNDED_SCALAR_READS`], [`ROUNDED_POINT_SAMPLES`], [`FENCED_MEETINGS`], [`STRIPPED_GONE`]): a
 //!   form chosen for the program in `emit`, or a lowering detail ([`rule_of`], [`idle_lds_reads`],
 //!   [`lowering_of`], [`stripped_gone`]: the lists' analyses are general, the lists say for which
 //!   programs they are on). The key is the hash a program is known by ([`hash`]): the first 16 hex digits of the BLAKE3 of
@@ -488,6 +488,13 @@ const EXCHANGED_ADDS: &[u64] = include!("by_hash/exchanged_adds.rs");
 /// start but not its end. What the program reads past its view: with the entries.
 const BOUNDED_SCALAR_READS: &[u64] = include!("by_hash/bounded_scalar_reads.rs");
 
+/// Programs that sample a cube array by the console's 2D array dimension, with the byte offset of
+/// that `image_sample_lz`. The console's image instructions have one dimension for both: such a
+/// read names the texel by a cube's face coordinates and, as its layer, the face plus 8 times the
+/// cube (`lower`, `array_kind`). The host's sampler takes a direction and a cube, and gets
+/// nothing from a view of another kind. What each reads: with the entries.
+const CUBE_ARRAYS: &[(u64, usize)] = include!("by_hash/cube_arrays.rs");
+
 /// Programs whose point samples through an immediate sampler that rounds (truncation bit clear)
 /// move their coordinates up by 1/512 of a texel, half the 1/256 grid read back on PC RDNA2 (the
 /// console's own is not measured), so the host reads the texel that grid rounds to at an edge
@@ -558,6 +565,8 @@ pub(super) struct Lowering {
     pub ordered_views: bool,
     /// [`EXCHANGED_ADDS`].
     pub exchanged_adds: bool,
+    /// [`CUBE_ARRAYS`]: the offset of the sample.
+    pub cube_array: Option<usize>,
     /// [`BOUNDED_SCALAR_READS`].
     pub bounded_scalar_reads: bool,
     /// [`ROUNDED_POINT_SAMPLES`].
@@ -614,6 +623,7 @@ fn lowering_of_with_classifier_uint(h: u64, classifier_uint: bool) -> Lowering {
         own_barriers: OWN_BARRIERS.iter().find(|e| e.0 == h).map(|e| e.1),
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
+        cube_array: CUBE_ARRAYS.iter().find(|e| e.0 == h).map(|e| e.1),
         bounded_scalar_reads: BOUNDED_SCALAR_READS.contains(&h),
         rounded_points: ROUNDED_POINT_SAMPLES.contains(&h),
         fenced_meetings: FENCED_MEETINGS.contains(&h),
@@ -649,6 +659,7 @@ thread_local! {
             own_barriers: None,
             ordered_views: false,
             exchanged_adds: false,
+            cube_array: None,
             bounded_scalar_reads: false,
             rounded_points: false,
             fenced_meetings: false,
@@ -1023,6 +1034,7 @@ fn feed_static(h: u64, r: Rules, f: &mut Feed, log: &mut dyn FnMut(u64)) -> (boo
     let l = lowering_of(h);
     if l != Lowering::default() {
         let Lowering {
+            cube_array,
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
             bounded_scalar_reads, rounded_points, fenced_meetings, uint_buffer, uint_image,
             lifted_limit,
@@ -1044,6 +1056,11 @@ fn feed_static(h: u64, r: Rules, f: &mut Feed, log: &mut dyn FnMut(u64)) -> (boo
             f.u64(8);
             f.u64(u64::from(user_data));
             f.u32(dword);
+        }
+        // (its own marker, and only when there is one)
+        if let Some(offset) = cube_array {
+            f.u64(13);
+            f.usize(offset);
         }
         // Only when on, so that the digest of every program the list does not name stays
         // as it was.
@@ -1357,6 +1374,17 @@ mod tests {
         assert!(!lowering_of(0).rounded_points);
     }
 
+    /// Each program [`CUBE_ARRAYS`] names gets its sample in its lowering details, and a program
+    /// it does not name does not.
+    #[test]
+    fn cube_arrays_reach_the_lowering() {
+        assert_eq!(CUBE_ARRAYS.len(), 6);
+        for &(h, offset) in CUBE_ARRAYS {
+            assert_eq!(lowering_of(h).cube_array, Some(offset), "{h:016x}");
+        }
+        assert_eq!(lowering_of(CUBE_ARRAYS[0].0 ^ 1).cube_array, None);
+    }
+
     /// [`rules_digest_with_scoped`] of `program`, as [`rules_digest`] derives its code key
     /// and facts.
     #[allow(clippy::too_many_arguments)]
@@ -1409,7 +1437,8 @@ mod tests {
     /// depend on the order.
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 15] = [
+        let tables: [(&str, Vec<u64>); 16] = [
+            ("CUBE_ARRAYS", CUBE_ARRAYS.iter().map(|e| e.0).collect()),
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
@@ -1889,6 +1918,7 @@ mod tests {
             .iter()
             .map(|e| e.0)
             .chain(OWN_BARRIERS.iter().map(|e| e.0))
+            .chain(CUBE_ARRAYS.iter().map(|e| e.0))
             .chain(IDLE_LDS_READS.iter().copied())
             .chain(ALIKE.iter().copied())
             .chain(HALF_WAVE_LDS.iter().copied())

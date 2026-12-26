@@ -907,6 +907,9 @@ pub(super) mod gpu {
         /// 0, with `levels` levels, whose texel x holds x at every level (so a
         /// sample tells which texel it read).
         Texture { width: u32, levels: u16 },
+        /// A shader resource view of `count` layers of 2 x 2 texels, whose texel (x, y) of
+        /// layer n holds 10 n + 2 y + x: as an array of cubes, or as a 2D array.
+        Layers { count: u16, cubes: bool },
     }
 
     /// Runs `shader` once per case (the case in its root constants) on
@@ -1027,12 +1030,17 @@ pub(super) mod gpu {
                 p.cast::<u32>().add(t.slot as usize).write(t.stride);
                 let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + t.slot as usize * step };
                 match t.view {
-                    TestView::Texture { width, levels } => {
+                    TestView::Texture { .. } | TestView::Layers { .. } => {
+                        let (width, height, layers, levels) = match t.view {
+                            TestView::Texture { width, levels } => (width, 1, 1, levels),
+                            TestView::Layers { count, .. } => (2, 2, count, 1),
+                            _ => unreachable!(),
+                        };
                         let desc = D3D12_RESOURCE_DESC {
                             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
                             Width: u64::from(width),
-                            Height: 1,
-                            DepthOrArraySize: 1,
+                            Height: height,
+                            DepthOrArraySize: layers,
                             MipLevels: levels,
                             Format: t.format,
                             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
@@ -1044,14 +1052,20 @@ pub(super) mod gpu {
                             .CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut tex)
                             .map_err(|e| e.to_string())?;
                         let tex = tex.ok_or("a texture")?;
-                        for mip in 0..levels {
+                        for (layer, mip) in (0..layers).flat_map(|n| (0..levels).map(move |mip| (n, mip))) {
                             let width = (width >> mip).max(1);
                             let pitch = (4 * width).next_multiple_of(256);
-                            let up = buffer(device, u64::from(pitch), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+                            let up = buffer(
+                                device,
+                                u64::from(pitch * height),
+                                D3D12_HEAP_TYPE_UPLOAD,
+                                D3D12_RESOURCE_STATE_GENERIC_READ,
+                            );
                             let mut q = std::ptr::null_mut();
                             up.Map(0, None, Some(&mut q)).map_err(|e| e.to_string())?;
-                            for x in 0..width {
-                                q.cast::<f32>().add(x as usize).write(x as f32);
+                            for (x, y) in (0..height).flat_map(|y| (0..width).map(move |x| (x, y))) {
+                                let at = (y * pitch / 4 + x) as usize;
+                                q.cast::<f32>().add(at).write((u32::from(layer) * 10 + 2 * y + x) as f32);
                             }
                             up.Unmap(0, None);
                             let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
@@ -1059,7 +1073,7 @@ pub(super) mod gpu {
                                 Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
                                     Format: t.format,
                                     Width: width,
-                                    Height: 1,
+                                    Height: height,
                                     Depth: 1,
                                     RowPitch: pitch,
                                 },
@@ -1074,7 +1088,9 @@ pub(super) mod gpu {
                                 // SAFETY: as above.
                                 pResource: std::mem::transmute_copy(&tex),
                                 Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: mip.into() },
+                                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                                    SubresourceIndex: u32::from(layer * levels + mip),
+                                },
                             };
                             list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
                             _source.push(up);
@@ -1084,7 +1100,22 @@ pub(super) mod gpu {
                             D3D12_RESOURCE_STATE_COPY_DEST,
                             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                         )]);
-                        device.CreateShaderResourceView(&tex, None, at);
+                        let cubes = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                            Format: t.format,
+                            ViewDimension: D3D12_SRV_DIMENSION_TEXTURECUBEARRAY,
+                            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                TextureCubeArray: D3D12_TEXCUBE_ARRAY_SRV {
+                                    MostDetailedMip: 0,
+                                    MipLevels: levels.into(),
+                                    First2DArrayFace: 0,
+                                    NumCubes: u32::from(layers / 6),
+                                    ResourceMinLODClamp: 0.0,
+                                },
+                            },
+                        };
+                        let view = matches!(t.view, TestView::Layers { cubes: true, .. }).then_some(&raw const cubes);
+                        device.CreateShaderResourceView(&tex, view, at);
                         _source.push(tex);
                     }
                     TestView::Store => {
@@ -1898,6 +1929,73 @@ pub(super) mod gpu {
             });
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// The one `image_sample_lz` a program's entry of `by_hash::CUBE_ARRAYS` names (the test
+    /// stands in for one with an override) reads the cube its layer names, the face plus 8
+    /// times the cube, at the texel the face coordinates name (1 to 2 across a face). At any
+    /// other offset the console's 2D array dimension stays a 2D array.
+    #[test]
+    fn a_named_sample_reads_a_cube_array_by_face_and_cube() {
+        use super::super::by_hash::{Lowering, set_test_lowering};
+
+        struct Restore(Option<Lowering>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                set_test_lowering(self.0);
+            }
+        }
+        // Load the image from the heap, then image_sample_lz v0, v[1:3] of the 2D array
+        // dimension, through an immediate clamp sampler with point filters.
+        let mut body = vec![s_mov_b32(7, 0x80)];
+        body.extend([0x3D << 26 | 0x03 << 18 | 12 << 6 | 6 >> 1, 3 << 25]);
+        for (reg, word) in [(20, 0x92), (21, 0), (22, 1 << 26)] {
+            body.extend([s_mov_b32(reg, 0xFF), word]);
+        }
+        body.push(s_mov_b32(23, 0x80));
+        // (the words `cs_native` puts first: a move, a descriptor load, four moves)
+        let offset = 4 * (7 + body.len());
+        body.extend([0x3C << 26 | 0x27 << 18 | 0x128, 1 | 3 << 16 | 5 << 21]);
+
+        const CUBES: u32 = 3;
+        for named in [true, false] {
+            let _restore = Restore(set_test_lowering(Some(Lowering {
+                cube_array: Some(if named { offset } else { offset + 4 }),
+                ..Lowering::default()
+            })));
+            let shader = build_cs_full(
+                &body,
+                true,
+                test_cs_io([1, 1, 1]),
+                false,
+                true,
+                None,
+                0,
+                (|_| {}, |_| {}),
+            );
+            let typed = Typed {
+                slot: 1,
+                format: DXGI_FORMAT_R32_FLOAT,
+                stride: 0,
+                view: TestView::Layers { count: 6 * CUBES as u16, cubes: named },
+            };
+            let mut cases = Vec::new();
+            let mut want = std::collections::HashMap::new();
+            for (cube, face) in (0..CUBES).flat_map(|c| (0..6).map(move |f| (c, f))) {
+                for (x, y) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                    let (first, layer) =
+                        if named { (1.25f32, face + 8 * cube) } else { (0.25, face + 6 * cube) };
+                    let across = |k: u32| (first + 0.5 * k as f32).to_bits();
+                    let case = [across(x), across(y), (layer as f32).to_bits(), 32];
+                    cases.push(case);
+                    want.insert(case, (10 * (face + 6 * cube) + 2 * y + x) as f32);
+                }
+            }
+            run_cases_with(&shader, &cases, Some(typed), |backend, case, got| {
+                let layer = f32::from_bits(case[2]);
+                assert_eq!(f32::from_bits(got), want[&case], "{backend}: named {named}, layer {layer}");
+            });
+        }
     }
 
     #[test]

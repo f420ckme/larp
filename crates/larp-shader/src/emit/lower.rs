@@ -17135,7 +17135,7 @@ impl<'a> Lower<'a> {
                         1 => 2,
                         2 => 4,
                         4 => 6,
-                        5 => 7,
+                        5 => array_kind(ui),
                         _ => return Err("an image dimension (cube or MSAA)"),
                     };
                     ((kind | u, 0x409), Some(kind))
@@ -17296,11 +17296,17 @@ impl<'a> Lower<'a> {
                 let hi = self.s.m.bin(c, Bin::And, hi, mask);
                 let ht = self.s.m.bin(c, Bin::Shl, height, k14);
                 let d2 = self.s.m.bin(c, Bin::Or, hi, ht);
-                let ty = [0, 8, 9, 0, 10, 0, 12, 13][kind as usize];
-                let base = k(self, 0xFAC | ty << 28);
-                let last = self.s.m.bin(c, Bin::Shl, levels, k16);
-                let d3 = self.s.m.bin(c, Bin::Or, base, last);
-                vec![(1, d1), (2, d2), (3, d3), (4, depth)]
+                // The cube array's host dimensions give its width and height, but not the
+                // corresponding guest descriptor type or depth field. Leave those words missing
+                // as we do for the other descriptor fields we cannot reconstruct.
+                if let Some(ty) = guest_image_type(kind) {
+                    let base = k(self, 0xFAC | ty << 28);
+                    let last = self.s.m.bin(c, Bin::Shl, levels, k16);
+                    let d3 = self.s.m.bin(c, Bin::Or, base, last);
+                    vec![(1, d1), (2, d2), (3, d3), (4, depth)]
+                } else {
+                    vec![(1, d1), (2, d2)]
+                }
             }
             None => {
                 // A raw view counts bytes; the descriptor's record count is in elements.
@@ -22798,9 +22804,11 @@ impl<'a> Lower<'a> {
                 (5, 3)
             }
             4 => (6, 2),
-            5 => (7, 3),
+            5 => (array_kind(inst), 3),
             _ => return Err("an image dimension (cube loads or MSAA)"),
         };
+        // Sampled by a direction: a cube (5) or one cube of an array (9).
+        let cube = matches!(kind, 5 | 9);
         // Address VGPRs in order.
         let mut regs = Vec::new();
         for a in addr {
@@ -23103,7 +23111,7 @@ impl<'a> Lower<'a> {
             // gradients (x then y) come before the coordinates.
             let spatial = coords - usize::from(kind == 6 || kind == 7);
             // A cube's gradients are the two of its face coordinates.
-            let grads = if kind == 5 { 2 } else { spatial };
+            let grads = if cube { 2 } else { spatial };
             let deriv_regs = if op == 63 {
                 if *a16 {
                     grads.div_ceil(2)
@@ -23122,7 +23130,7 @@ impl<'a> Lower<'a> {
                     l.as_float(x)
                 }
             };
-            if kind == 5 && (*unorm || op == 81) {
+            if cube && (*unorm || op == 81) {
                 return Err("a cube sample with texel coordinates or a level query");
             }
             // The coordinates the host's sampler takes, of the coordinate VGPRs' values `raw`
@@ -23143,7 +23151,15 @@ impl<'a> Lower<'a> {
                     }
                     *slot = to_float(l, x);
                 }
-                if kind == 5 {
+                if kind == 9 {
+                    let layer = l.s.m.cast(c, Cast::FpToUi, cs[2], l.s.t.i32);
+                    let (three, seven) = (l.s.m.i32(3), l.s.m.i32(7));
+                    let nth = l.s.m.bin(c, Bin::LShr, layer, three);
+                    cs[3] = l.s.m.cast(c, Cast::UiToFp, nth, l.s.t.f32);
+                    let face = l.s.m.bin(c, Bin::And, layer, seven);
+                    cs[2] = l.s.m.cast(c, Cast::UiToFp, face, l.s.t.f32);
+                }
+                if cube {
                     let dir = l.cube_direction(cs[0], cs[1], cs[2]);
                     cs[..3].copy_from_slice(&dir);
                 }
@@ -23199,7 +23215,7 @@ impl<'a> Lower<'a> {
                 }
                 return Ok(());
             }
-            let offsets = if kind == 5 {
+            let offsets = if cube {
                 0
             } else {
                 (coords - usize::from(kind == 6 || kind == 7)).min(3)
@@ -23261,7 +23277,7 @@ impl<'a> Lower<'a> {
             if op == 62
                 && super::by_hash::current_lowering().rounded_points
                 && !*unorm
-                && kind != 5
+                && !cube
                 && let Source::Constant(w) = ss
                 && let [w0, w1, w2, w3, ..] = w[..]
                 && point_rounds(w0, w2)
@@ -23359,7 +23375,7 @@ impl<'a> Lower<'a> {
                     let [c0, c1, c2] = lanes.map(|raw| make_coords(self, &raw));
                     let scale = bias.map(|b| self.unary(21, b)); // 2^bias (Exp is base 2)
                     let mut g = vec![fu; 6];
-                    for k in 0..if kind == 5 { 3 } else { spatial } {
+                    for k in 0..if cube { 3 } else { spatial } {
                         let mut dx = self.s.m.bin(c, Bin::Sub, c1[k], c0[k]);
                         let mut dy = self.s.m.bin(c, Bin::Sub, c2[k], c0[k]);
                         if let Some(s) = scale {
@@ -23398,7 +23414,7 @@ impl<'a> Lower<'a> {
                         Some(("sampleLevel.f32", 62))
                     }
                 }
-                63 if kind == 5 => {
+                63 if cube => {
                     // A cube with explicit gradients: the host wants them
                     // as changes of the direction, the console gives the
                     // changes of the face coordinates (the face is one
@@ -23949,9 +23965,8 @@ impl<'a> Lower<'a> {
     /// The direction a cube sample's face coordinates stand for: the
     /// console takes s and t in [1, 2] (`v_cubesc`/`v_cubetc` over
     /// `|v_cubema|`, plus 1.5) and the face id (`v_cubeid`), which the
-    /// host's cube sampling turns back into the same texel.
-    // shortcut: the view is taken as a cube, not a cube array (whose face
-    // operand adds 8 × the slice).
+    /// host's cube sampling turns back into the same texel. (A cube array's
+    /// layer is the face plus 8 × the cube: [`array_kind`], `image`.)
     fn cube_direction(&mut self, s: V, t: V, face: V) -> [V; 3] {
         let c = self.cur;
         let k = |l: &mut Self, v: f32| l.s.m.f32(v.to_bits());
@@ -26352,6 +26367,31 @@ mod rne_tests {
 }
 
 
+
+/// The guest image descriptor's type for a host kind we know how to reconstruct.
+fn guest_image_type(kind: u32) -> Option<u32> {
+    [0, 8, 9, 0, 10, 0, 12, 13].get(kind as usize).copied()
+}
+
+#[cfg(test)]
+#[test]
+fn unknown_guest_image_type_is_not_fabricated() {
+    // All previously supported descriptor dimensions retain their original type.
+    for (kind, ty) in [(1, 8), (2, 9), (4, 10), (6, 12), (7, 13)] {
+        assert_eq!(guest_image_type(kind), Some(ty));
+    }
+    // A host cube array has no established guest type/depth reconstruction.
+    assert_eq!(guest_image_type(9), None);
+    assert_eq!(guest_image_type(u32::MAX), None);
+}
+
+/// The host's kind of view for an image access of the console's 2D array dimension: a 2D array
+/// (7), or a cube array (9) for the one sample `by_hash::CUBE_ARRAYS` names in this program.
+fn array_kind(inst: &Inst) -> u32 {
+    let sample = super::by_hash::current_lowering().cube_array;
+    let cubes = sample == Some(inst.machine.offset) && inst.name() == "image_sample_lz";
+    if cubes { 9 } else { 7 }
+}
 
 /// Whether the console's immediate sampler with words 0 and 2 (`SQ_IMG_SAMP_WORD0-3`) takes a
 /// point sample by rounding its scaled coordinate, from one level: its truncation bit (word 0,
