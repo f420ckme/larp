@@ -110,9 +110,9 @@ struct Opt {
     /// The choice the profile for small cards holds for this run
     /// ([`small_card`]); the player's own stays in `wanted`.
     held: Pick,
-    /// The environment's value, when a variable fixes the option: its text
-    /// and the number.
-    env: Option<(String, f64)>,
+    /// The environment's value, when a variable fixes the option, includes its text,
+    /// the number, and the variable that supplied it.
+    env: Option<(String, f64, &'static str)>,
 }
 
 /// What fixes an option for this run: the menu shows it and changes nothing.
@@ -170,8 +170,8 @@ impl Opt {
 
     /// What fixes the option for this run, if anything does.
     fn fixed(&self) -> Option<Fixed> {
-        if let Some((text, value)) = &self.env {
-            return Some(Fixed { text: text.clone(), value: *value, var: Some(self.def.env.unwrap_or_default()) });
+        if let Some((text, value, var)) = &self.env {
+            return Some(Fixed { text: text.clone(), value: *value, var: Some(*var) });
         }
         self.held.map(|i| Fixed { text: self.display_text(Some(i)), value: self.def.choices[i].value, var: None })
     }
@@ -456,19 +456,30 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
 }
 
 /// The environment's value for `s`, if a variable fixes it.
-fn env(s: &Setting, rejected: &mut Vec<String>) -> Option<(String, f64)> {
+fn env(s: &Setting, rejected: &mut Vec<String>) -> Option<(String, f64, &'static str)> {
     let var = s.env?;
-    env_with(s, var, &|name| std::env::var(name).ok(), rejected)
+    env_with_source(s, var, &|name| std::env::var(name).ok(), rejected)
 }
 
-/// [`env`] with the variable's text taken by `lookup` (a closure, so a test
-/// can inject it and no process-global variable is set).
+/// Pair-only view for tests of environment parsing.
+#[cfg(test)]
 fn env_with(
     s: &Setting,
     var: &str,
     lookup: &dyn Fn(&str) -> Option<String>,
     rejected: &mut Vec<String>,
 ) -> Option<(String, f64)> {
+    env_with_source(s, var, lookup, rejected).map(|(text, value, _)| (text, value))
+}
+
+/// Read the variable's text using `lookup` and return the name that supplied
+/// the accepted value. Tests can inject a lookup without changing the environment.
+fn env_with_source<'a>(
+    s: &Setting,
+    var: &'a str,
+    lookup: &dyn Fn(&str) -> Option<String>,
+    rejected: &mut Vec<String>,
+) -> Option<(String, f64, &'a str)> {
     let text = if matches!(s.target, Target::OutputSize { .. }) {
         // The first variable that is set and whose trimmed text is a value
         // this option takes; empty/blank values are treated as unset, and
@@ -483,7 +494,7 @@ fn env_with(
                 continue;
             }
             if let Some(value) = output_size_value(s, trimmed) {
-                return Some((trimmed.to_owned(), value));
+                return Some((trimmed.to_owned(), value, name));
             }
             rejected.push(format!(
                 "{name}={trimmed:?} (accepted: {})",
@@ -596,7 +607,7 @@ fn env_with(
         }
     };
     match value {
-        Some(v) => Some((text.trim().to_owned(), v)),
+        Some(v) => Some((text.trim().to_owned(), v, var)),
         // Blank (cmd keeps the space of `set LARP_UPSCALER= && ...`): unset,
         // as the start options' variables take it (`extra::env_chooses`).
         None if text.trim().is_empty() => None,
@@ -1351,7 +1362,7 @@ pub fn load(path: PathBuf) {
         .filter_map(|o| {
             o.env
                 .as_ref()
-                .map(|(t, _)| format!("{}={t} ({})", o.def.key, o.def.env.unwrap_or_default()))
+                .map(|(t, _, var)| format!("{}={t} ({var})", o.def.key))
         })
         .collect();
     println!(
@@ -1593,8 +1604,8 @@ fn lod_say(said: &AtomicU8) -> bool {
 /// the next frame; from a thread's loop when that condition is not watched
 /// (no hook of it in this build).
 ///
-/// With `LARP_LOD_GOVERNOR` the value held is that one, or the title's own where nothing is asked
-/// for, times the governor's factor ([`lod_governed`]).
+/// Under streaming pressure, or with a frame-rate target in `LARP_LOD_GOVERNOR`, the value held is
+/// the player's distance or the title's own, times the governor's factor ([`lod_governed`]).
 pub fn lod_scale_once() {
     let want = LOD_WANT.load(Ordering::Relaxed);
     if let Some(factor) = larp_gpu::lod_governor::factor(crate::vehicle::playing()) {
@@ -3186,7 +3197,7 @@ mod tests {
         };
         // SAFETY: only this test reads or writes this variable.
         unsafe { std::env::set_var(VAR, value) };
-        let got = env(&s, &mut Vec::new());
+        let got = env(&s, &mut Vec::new()).map(|(text, value, _)| (text, value));
         // SAFETY: as above.
         unsafe { std::env::remove_var(VAR) };
         got
@@ -3199,7 +3210,7 @@ mod tests {
         let s = Setting { env: Some(var), ..*def };
         // SAFETY: only the one test that names this variable reads or writes it.
         unsafe { std::env::set_var(var, value) };
-        let got = env(&s, &mut Vec::new()).map(|(_, v)| v);
+        let got = env(&s, &mut Vec::new()).map(|(_, v, _)| v);
         // SAFETY: as above.
         unsafe { std::env::remove_var(var) };
         got
@@ -3390,7 +3401,7 @@ mod tests {
         };
         // SAFETY: only this call reads or writes this variable.
         unsafe { std::env::set_var(var, value) };
-        let got = env(&s, &mut Vec::new());
+        let got = env(&s, &mut Vec::new()).map(|(text, value, _)| (text, value));
         // SAFETY: as above.
         unsafe { std::env::remove_var(var) };
         got

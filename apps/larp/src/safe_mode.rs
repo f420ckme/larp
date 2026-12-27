@@ -1084,6 +1084,11 @@ pub fn plan(safe: bool, strict: bool, cache_dir: &Path, given: Given) -> Plan {
             why: "keep the ordinary manual MVFG context lifetime",
         },
         Override {
+            var: "LARP_LOD_GOVERNOR",
+            value: "0".to_owned(),
+            why: "keep the chosen object-detail distance fixed while recovering",
+        },
+        Override {
             var: "LARP_STAGING_CARD_CAP",
             value: "0".to_owned(),
             why: "restore uncapped staging and normal idle retirement while recovering",
@@ -1352,6 +1357,32 @@ mod tests {
         assert_eq!(plan.stream_budget, Some(3000));
         assert_eq!(plan.card_budget, Some(5000));
         assert_eq!(banner(&plan), "");
+    }
+
+    #[test]
+    fn safe_mode_keeps_object_detail_distance_fixed() {
+        let normal = plan(false, false, &cache(), Given::default());
+        assert_eq!(value(&normal, "LARP_LOD_GOVERNOR"), None);
+        for (safe, strict) in [(true, false), (true, true), (false, true)] {
+            let p = plan(safe, strict, &cache(), Given::default());
+            assert_eq!(p.console, Some(Console::SeriesS));
+            assert_eq!(p.stream_budget, Some(2000));
+            assert_eq!(p.card_budget, Some(4096));
+            for p in [p.clone(), p.clone().from_previous_crash(false), p.from_previous_crash(true)] {
+                assert_eq!(value(&p, "LARP_LOD_GOVERNOR"), Some("0"));
+                assert_eq!(p.overrides.iter().filter(|o| o.var == "LARP_LOD_GOVERNOR").count(), 1);
+            }
+        }
+        let given = Given {
+            console: Some(Console::SeriesX),
+            stream_budget: Some(3000),
+            card_budget: Some(5000),
+        };
+        let p = plan(true, false, &cache(), given).from_previous_crash(false);
+        assert_eq!(value(&p, "LARP_LOD_GOVERNOR"), Some("0"));
+        assert_eq!(p.console, given.console);
+        assert_eq!(p.stream_budget, given.stream_budget);
+        assert_eq!(p.card_budget, given.card_budget);
     }
 
     #[test]
@@ -1638,6 +1669,7 @@ mod tests {
             "LARP_FG_HUDLESS_LAZY=0",
             "LARP_SL_INPUT_IDLE_TRIM=0",
             "LARP_DISPLAY_MODE=windowed",
+            "LARP_LOD_GOVERNOR=0",
             "LARP_STAGING_CARD_CAP=0",
             "safe-pipelines",
             "2000 MB",

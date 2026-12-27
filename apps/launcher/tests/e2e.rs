@@ -2262,14 +2262,7 @@ fn recommended_settings_are_shown_first_then_set_and_can_be_undone() {
     let keys: Vec<&str> = review.items.iter().map(|i| i.change.line.key).collect();
     assert_eq!(
         keys,
-        [
-            "console",
-            "resolution",
-            "upscaler_mode",
-            "texture_detail",
-            "texture_level_bias",
-            "stream_budget",
-        ]
+        ["console", "resolution", "upscaler_mode", "texture_detail", "texture_level_bias", "stream_budget"]
     );
     assert!(review.items.iter().all(|i| i.left.is_none()));
     // There are saves, so the player decides about the console. All else is ticked.
@@ -2312,6 +2305,36 @@ fn recommended_settings_are_shown_first_then_set_and_can_be_undone() {
     assert_eq!(read(&options), "frame_rate = 60\nstream_budget = 5000\n");
     assert!(app.cfg.recommended_undo.is_empty());
     assert!(app.notices.last().unwrap().text.contains("left as they are"));
+}
+
+#[test]
+fn low_memory_recommendations_write_bias_and_generation_and_undo() {
+    let (d, mut app) = windows_app("recommended-ada");
+    app.gpu = GpuInfo::from_adapters(vec![Adapter {
+        name: "NVIDIA GeForce RTX 4060".into(),
+        vendor: Vendor::Nvidia,
+        vram: 8 << 30,
+        driver: String::new(),
+    }]);
+    let own = d.larp_root.join("data").join(demo::PROFILE).join("settings.ini");
+    let settings = "[picture]\nupscaler_mode = performance\ntexture_detail = 2 levels down\ntexture_level_bias = -1\nframe_generation = 4x\n";
+    std::fs::write(&own, settings).unwrap();
+    let env = d.larp_root.join("user.env");
+    let overrides = read(&env).replace("LARP_FRAME_GENERATION=2x\r\n", "");
+    std::fs::write(&env, &overrides).unwrap();
+    app.reload_files();
+    let review = reviewed(&mut app);
+    assert!(review.items.iter().all(|i| !matches!(i.change.line.key, "upscaler_mode" | "texture_detail")));
+    assert!(review.items.iter().any(|i| i.change.line.key == "frame_generation" && i.left.is_none()));
+    app.apply_recommended(&review);
+    let text = read(&own);
+    assert!(text.contains("texture_level_bias = 0") && text.contains("frame_generation = 2x"), "{text}");
+    app.undo_recommended();
+    if let Some(confirm) = app.confirm.take() {
+        app.confirmed(confirm);
+    }
+    assert_eq!(read(&own), settings);
+    assert_eq!(read(&env), overrides);
 }
 
 #[test]
@@ -2369,8 +2392,8 @@ fn recommended_settings_leave_alone_what_is_unticked_or_fixed() {
 fn a_second_recommendation_still_goes_back_to_the_players_own_values() {
     let (d, mut app) = windows_app("recommended-twice");
     let own = d.larp_root.join("data").join(demo::PROFILE).join("settings.ini");
-    std::fs::write(&own, "[picture]\nupscaler_mode = performance\n").unwrap();
-    for (name, gb, mode) in [("3070", 8, "performance"), ("4080", 16, "quality")] {
+    std::fs::write(&own, "[picture]\nupscaler_mode = quality\n").unwrap();
+    for (name, gb, mode) in [("3070", 8, "balanced"), ("4080", 16, "quality")] {
         app.gpu = GpuInfo::from_adapters(vec![Adapter {
             name: format!("NVIDIA GeForce RTX {name}"),
             vendor: Vendor::Nvidia,
@@ -2382,6 +2405,6 @@ fn a_second_recommendation_still_goes_back_to_the_players_own_values() {
         assert!(read(&own).contains(&format!("upscaler_mode = {mode}\n")));
     }
     app.undo_recommended();
-    assert!(read(&own).contains("upscaler_mode = performance\n"));
+    assert!(read(&own).contains("upscaler_mode = quality\n"));
     assert_eq!(app.cfg.profile, ConsoleProfile::SeriesX);
 }

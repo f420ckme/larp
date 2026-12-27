@@ -21971,8 +21971,7 @@ impl Host {
         let mut refused_shows = Vec::new();
         let mut retry = false;
         let mut own_buffers = Vec::new();
-        let mut steps: Vec<MipsStep> = Vec::new();
-        let mut step_ops: Vec<usize> = Vec::new();
+        let mut steps: Vec<MipsCommand> = Vec::new();
         for (op_idx, op) in ops.iter().enumerate() {
             match op {
                 Op::Upload { into, buffer, arena, .. } => {
@@ -21986,8 +21985,7 @@ impl Host {
                         }
                         continue;
                     };
-                    steps.push(MipsStep::Upload(i));
-                    step_ops.push(op_idx);
+                    steps.push(MipsCommand { step: MipsStep::Upload(i), op: op_idx });
                 }
                 Op::Copy { from, into, .. } => {
                     let Some(f) = find(&mut seen, &mut seen_idx, from) else {
@@ -22018,8 +22016,7 @@ impl Host {
                         debug_assert_ne!(f, i, "mips_send: Op::Copy from and into must be distinct Hosted textures");
                         continue;
                     }
-                    steps.push(MipsStep::Copy { from: f, into: i });
-                    step_ops.push(op_idx);
+                    steps.push(MipsCommand { step: MipsStep::Copy { from: f, into: i }, op: op_idx });
                 }
                 Op::Shows { handle, hosted } => {
                     if find(&mut seen, &mut seen_idx, hosted).is_some() {
@@ -22061,7 +22058,7 @@ impl Host {
         unsafe {
             let mut d3d_barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
             if !steps.is_empty() {
-                emit_mips_waves(&mut seen, |s| &mut s.slot, &steps, |seen, wave_barriers, wave_step_indices| {
+                emit_mips_waves(&mut seen, |s| &mut s.slot, steps.iter().map(|s| s.step), |seen, wave_barriers, wave_step_indices| {
                     if !wave_barriers.is_empty() {
                         d3d_barriers.clear();
                         d3d_barriers.extend(
@@ -22070,7 +22067,7 @@ impl Host {
                         list.ResourceBarrier(&d3d_barriers);
                     }
                     for &step_i in wave_step_indices {
-                        match (&steps[step_i], &ops[step_ops[step_i]]) {
+                        match (&steps[step_i].step, &ops[steps[step_i].op]) {
                             (&MipsStep::Upload(into), Op::Upload { buffer, copies, .. }) => {
                                 for &(subresource, footprint) in copies {
                                     let to = D3D12_TEXTURE_COPY_LOCATION {
@@ -44427,6 +44424,14 @@ enum MipsStep {
     Copy { from: usize, into: usize },
 }
 
+/// A scheduled step and its source operation, kept together so skipped
+/// operations do not require a second allocation for an index table.
+#[derive(Clone, Copy, Debug)]
+struct MipsCommand {
+    step: MipsStep,
+    op: usize,
+}
+
 /// Per-texture wave usage tracker for [`emit_mips_waves`].
 #[derive(Clone, Copy, Debug)]
 struct MipsWaveSlot {
@@ -44486,17 +44491,14 @@ impl MipsWaveSlot {
 fn emit_mips_waves<T>(
     textures: &mut [T],
     slot: impl Fn(&mut T) -> &mut MipsWaveSlot,
-    steps: &[MipsStep],
+    steps: impl IntoIterator<Item = MipsStep>,
     mut on_wave: impl FnMut(&[T], &[(usize, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)], &[usize]),
 ) {
-    if steps.is_empty() {
-        return;
-    }
     let mut barriers: Vec<(usize, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)> = Vec::new();
     let mut wave_steps: Vec<usize> = Vec::new();
     let mut wave_gen: u32 = 1;
 
-    for (step_idx, &step) in steps.iter().enumerate() {
+    for (step_idx, step) in steps.into_iter().enumerate() {
         match step {
             MipsStep::Upload(i) => {
                 if slot(&mut textures[i]).conflicts(wave_gen, D3D12_RESOURCE_STATE_COPY_DEST) {
@@ -44871,7 +44873,7 @@ mod mips_send_wave_tests {
     ) -> (Vec<RecordedWave>, Vec<D3D12_RESOURCE_STATES>) {
         let mut slots: Vec<_> = initial.iter().copied().map(MipsWaveSlot::new).collect();
         let mut waves = Vec::new();
-        emit_mips_waves(&mut slots, |s| s, steps, |_, barriers, step_indices| {
+        emit_mips_waves(&mut slots, |s| s, steps.iter().copied(), |_, barriers, step_indices| {
             waves.push((barriers.to_vec(), step_indices.to_vec()));
         });
         (waves, slots.into_iter().map(|s| s.state).collect())
@@ -44884,10 +44886,131 @@ mod mips_send_wave_tests {
         let mut textures = [(11, MipsWaveSlot::new(dst)), (12, MipsWaveSlot::new(dst))];
         let steps = [MipsStep::Upload(0), MipsStep::Copy { from: 0, into: 1 }, MipsStep::Upload(0)];
         let mut snapshots = Vec::new();
-        emit_mips_waves(&mut textures, |t| &mut t.1, &steps, |table, barriers, indices| {
+        emit_mips_waves(&mut textures, |t| &mut t.1, steps.iter().copied(), |table, barriers, indices| {
             snapshots.push((table[0].0, table[0].1.state, table[1].1.state, barriers.len(), indices.to_vec()));
         });
         assert_eq!(snapshots, [(11, dst, dst, 0, vec![0]), (11, src, dst, 1, vec![1]), (11, dst, dst, 1, vec![2])]);
+    }
+
+    #[derive(Clone, Copy)]
+    enum PlanInput {
+        Step(MipsStep),
+        SkippedUpload,
+        SkippedCopy,
+        Show,
+    }
+
+    fn plan_input(n: usize) -> Vec<PlanInput> {
+        (0..n)
+            .map(|i| match i % 7 {
+                0 | 4 => PlanInput::Step(MipsStep::Upload(i % 5)),
+                1 => PlanInput::SkippedUpload,
+                2 => PlanInput::SkippedCopy,
+                3 => PlanInput::Show,
+                _ => PlanInput::Step(MipsStep::Copy { from: (i + 1) % 5, into: i % 5 }),
+            })
+            .collect()
+    }
+
+    /// The former parallel vectors, retained only for comparison.
+    #[inline(never)]
+    fn old_mip_plan(input: &[PlanInput]) -> (Vec<MipsStep>, Vec<usize>) {
+        let (mut steps, mut ops) = (Vec::new(), Vec::new());
+        for (op, item) in input.iter().enumerate() {
+            if let PlanInput::Step(step) = item {
+                steps.push(*step);
+                ops.push(op);
+            }
+        }
+        (steps, ops)
+    }
+
+    #[inline(never)]
+    fn new_mip_plan(input: &[PlanInput]) -> Vec<MipsCommand> {
+        let mut steps = Vec::new();
+        for (op, item) in input.iter().enumerate() {
+            if let PlanInput::Step(step) = item {
+                steps.push(MipsCommand { step: *step, op });
+            }
+        }
+        steps
+    }
+
+    #[test]
+    fn mip_command_plan_preserves_operations_and_waves() {
+        let initial = [D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE; 5];
+        for n in [0, 1, 2, 3, 7, 8, 96, 1024] {
+            let input = plan_input(n);
+            let (old_steps, old_ops) = old_mip_plan(&input);
+            let new = new_mip_plan(&input);
+            assert!(old_steps.iter().copied().zip(old_ops.iter().copied())
+                .eq(new.iter().map(|c| (c.step, c.op))), "operation order at {n}");
+            let new_steps: Vec<_> = new.iter().map(|c| c.step).collect();
+            assert_eq!(collect_waves(&initial, &old_steps), collect_waves(&initial, &new_steps), "waves at {n}");
+        }
+    }
+
+    #[test]
+    fn mip_command_plan_keeps_expected_barriers_across_skipped_ops() {
+        let srv = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
+        let dst = D3D12_RESOURCE_STATE_COPY_DEST;
+        let src = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        let input = [
+            PlanInput::Step(MipsStep::Upload(0)),
+            PlanInput::SkippedUpload,
+            PlanInput::Step(MipsStep::Copy { from: 0, into: 1 }),
+            PlanInput::SkippedCopy,
+            PlanInput::Step(MipsStep::Upload(1)),
+        ];
+        let commands = new_mip_plan(&input);
+        assert!(commands.iter().map(|c| c.op).eq([0, 2, 4]));
+        let steps: Vec<_> = commands.iter().map(|c| c.step).collect();
+        let (waves, states) = collect_waves(&[srv, srv], &steps);
+        assert_eq!(waves, [
+            (vec![(0, srv, dst)], vec![0]),
+            (vec![(0, dst, src), (1, srv, dst)], vec![1, 2]),
+        ]);
+        assert_eq!(states, [src, dst]);
+    }
+
+    /// cargo test --release -p larp-gpu --lib mip_plan_storage_cost -- --ignored --nocapture
+    #[test]
+    #[ignore = "manual release benchmark"]
+    fn mip_plan_storage_cost() {
+        use std::hint::black_box;
+
+        eprintln!("MipsStep={} MipsCommand={} op index={}",
+            std::mem::size_of::<MipsStep>(), std::mem::size_of::<MipsCommand>(), std::mem::size_of::<usize>());
+        for n in [0, 1, 8, 96, 1024] {
+            let input = plan_input(n);
+            let (old_steps, old_ops) = old_mip_plan(&input);
+            let new = new_mip_plan(&input);
+            assert!(old_steps.iter().copied().zip(old_ops.iter().copied())
+                .eq(new.iter().map(|c| (c.step, c.op))));
+            let old_bytes = old_steps.capacity() * std::mem::size_of::<MipsStep>()
+                + old_ops.capacity() * std::mem::size_of::<usize>();
+            let new_bytes = new.capacity() * std::mem::size_of::<MipsCommand>();
+            eprintln!("{n} operations: reserved vector bytes old/new {old_bytes}/{new_bytes}");
+            let reps = 2_000_000 / n.max(1);
+            let mut timings = Vec::new();
+            for round in 0..8 {
+                let measure = |new: bool| {
+                    let start = std::time::Instant::now();
+                    for _ in 0..reps {
+                        if new { black_box(new_mip_plan(black_box(&input))); }
+                        else { black_box(old_mip_plan(black_box(&input))); }
+                    }
+                    start.elapsed().as_nanos() / reps as u128
+                };
+                let pair = if round % 2 == 0 { (measure(false), measure(true)) }
+                    else { let new = measure(true); (measure(false), new) };
+                timings.push(pair);
+            }
+            let (mut old, mut new): (Vec<_>, Vec<_>) = timings.into_iter().unzip();
+            old.sort_unstable();
+            new.sort_unstable();
+            eprintln!("{n} operations ns old/new median {} / {}", old[4], new[4]);
+        }
     }
 
     /// cargo test --release -p larp-gpu --lib mip_wave_chain_cost -- --ignored --nocapture
@@ -44905,7 +45028,7 @@ mod mips_send_wave_tests {
                 let mut batches = vec![vec![texture; n]; reps];
                 let start = std::time::Instant::now();
                 for batch in &mut batches {
-                    emit_mips_waves(black_box(batch), |t| &mut t.2, black_box(&steps), |_, barriers, indices| {
+                    emit_mips_waves(black_box(batch), |t| &mut t.2, black_box(&steps).iter().copied(), |_, barriers, indices| {
                         black_box((barriers, indices));
                     });
                     black_box(batch);

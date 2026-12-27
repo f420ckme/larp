@@ -234,7 +234,7 @@ impl Figures {
 /// room.)
 const MARGIN_LEAST: u64 = 160 << 20;
 /// The bounds of [`Figures::reserve`].
-const RESERVE_LEAST: u64 = 256 << 20;
+pub(crate) const RESERVE_LEAST: u64 = 256 << 20;
 const RESERVE_MOST: u64 = 1 << 30;
 
 /// How long figures are held when no frame begins (a load).
@@ -827,7 +827,12 @@ pub fn texture_drop() -> u32 {
 /// bands only when it looks at a texture again, which may be seldom.
 pub fn band_drop(band: u32) -> u32 {
     count_band();
-    texture_drop().max(adaptive_drop(PRESSURE_LEVEL.load(Relaxed) as u32, band))
+    effective_drop(texture_drop(), PRESSURE_LEVEL.load(Relaxed) as u32, band)
+}
+
+/// The player's choice remains in force when pressure asks for less thinning.
+fn effective_drop(player: u32, pressure: u32, band: u32) -> u32 {
+    player.max(adaptive_drop(pressure, band))
 }
 
 /// Bands chosen since the start, for the pressure's periodic line: less
@@ -913,8 +918,8 @@ pub(crate) fn adaptive_drop(level: u32, band: u32) -> u32 {
 /// own jobs; its own priorities and prefetch by motion stay its own.
 ///
 /// Stepped once a frame: up one level after [`RAISE_FRAMES`] frames in a row
-/// with refusals at the pool's budget, local use past the target or both
-/// memory segments tight;
+/// with refusals, local use past the target or both memory segments tight.
+/// An over-target card with a large refusal burst takes the first step at once;
 /// down one after a calm of [`LOWER_FRAMES`] frames (no refusals, local use
 /// under its target and no combined segment pressure; the title keeps its pool
 /// full as a cache, so a full pool that takes what it asks is calm), the calm
@@ -950,6 +955,9 @@ pub(crate) const MOST_PRESSURE: u32 = 4;
 /// bands thinned, the nearest whole).
 pub(crate) const CARD_OVER_MOST: u32 = 2;
 const RAISE_FRAMES: u32 = 8;
+/// A large burst on an already over-target card warrants one early raise.
+/// Later levels still require sustained pressure, especially near textures.
+const BURST_REFUSALS: u64 = 4096;
 const LOWER_FRAMES: u32 = 450;
 const MOST_BOUNCES: u32 = 3;
 
@@ -982,8 +990,9 @@ impl Pressure {
         if pressed {
             self.calm = 0;
             self.backoff_calm = 0;
-            self.hot += 1;
-            if self.hot >= RAISE_FRAMES && self.level < MOST_PRESSURE {
+            self.hot = self.hot.saturating_add(1);
+            let burst = self.level == 0 && s.card_over && s.refused >= BURST_REFUSALS;
+            if (burst || self.hot >= RAISE_FRAMES) && self.level < MOST_PRESSURE {
                 self.hot = 0;
                 let bounce_window = if self.level == 0 {
                     LOWER_FRAMES
@@ -1046,16 +1055,17 @@ impl Pressure {
 
 /// [`Pressure::level`], read at every band.
 static PRESSURE_LEVEL: AtomicU64 = AtomicU64::new(0);
+/// Whether the card was a small one at the last step (a budget under [`SMALL_CARD`]).
+static PRESSURE_SMALL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// The frame the pressure was last stepped in.
 static PRESSURE_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
-/// The pressure and the refusal counts (all, for the budget) at its last step.
+/// The pressure and the refusal counts (budget, other) at its last step.
 static PRESSURE: Mutex<(Pressure, [u64; 2])> = Mutex::new((Pressure::NEW, [0; 2]));
 
-/// The refusals of a frame that are a shortage: all of them (`refused`), less
-/// those `for_budget` where the pool's budget rises for them (`grows`,
-/// `crate::pager` **The elastic budget**).
-fn shortage(refused: u64, for_budget: u64, grows: bool) -> u64 {
-    if grows { refused.saturating_sub(for_budget) } else { refused }
+/// Refusals that indicate a shortage. Budget refusals count only when the
+/// elastic budget cannot rise; room and commit refusals always count.
+fn shortage([for_budget, other]: [u64; 2], grows: bool) -> u64 {
+    other.saturating_add(if grows { 0 } else { for_budget })
 }
 
 /// The room under the target the streamed pool could still fill: the card's,
@@ -1077,21 +1087,24 @@ pub(crate) fn pressure_tick(frame: u64) {
     let Some((refused_total, used, budget)) = crate::pager::pressure_sample() else { return };
     let Ok(mut g) = PRESSURE.try_lock() else { return };
     let (p, seen) = &mut *g;
-    let [refused, for_budget] = [0, 1].map(|i| refused_total[i].saturating_sub(seen[i]));
+    let refused = [0, 1].map(|i| refused_total[i].saturating_sub(seen[i]));
     *seen = refused_total;
     let card = snapshot();
+    if let Some(s) = card {
+        PRESSURE_SMALL.store(s.local.budget != 0 && s.local.budget < SMALL_CARD, Relaxed);
+    }
     let card_over = card.is_some_and(Snapshot::under_pressure);
     // With no figures nothing says there is room: the budget stays.
     let room = card.map_or(0, |s| {
         pool_growth_room(s.local, crate::texheap::bytes().unwrap_or_default(), crate::texheap::block())
     });
-    let short = shortage(refused, for_budget, !card_over && crate::pager::elastic_grows(room));
+    let short = shortage(refused, !card_over && crate::pager::elastic_grows(room));
     if frame % 600 == 0 {
         tracing::debug!(
             level = p.level,
             pool_mb = used >> 20,
             budget_mb = budget >> 20,
-            refused,
+            refused = short,
             card_over,
             bands = BAND_CALLS.load(Relaxed),
             "streaming pressure"
@@ -1103,7 +1116,7 @@ pub(crate) fn pressure_tick(frame: u64) {
             level,
             pool_mb = used >> 20,
             budget_mb = budget >> 20,
-            refused,
+            refused = short,
             card_over,
             "streaming pressure: far streamed textures thinned to level {level} of {MOST_PRESSURE} (0: as the title \
              chooses); the nearest keep their detail longest"
@@ -1117,6 +1130,11 @@ pub(crate) fn pressure_tick(frame: u64) {
 /// The streaming pressure's level now, for the menu and the panel.
 pub fn pressure_level() -> u32 {
     PRESSURE_LEVEL.load(Relaxed) as u32
+}
+
+/// [`pressure_level`] of a small card, 0 on a card from [`SMALL_CARD`] up.
+pub(crate) fn small_card_pressure_level() -> u32 {
+    if PRESSURE_SMALL.load(Relaxed) { pressure_level() } else { 0 }
 }
 
 /// The title's band choice is the layer's: [`ask_texture_drop`] reaches it.
@@ -1450,12 +1468,32 @@ pub(crate) fn copies_placeable_room() -> u64 {
     figures().map_or(max, |f| copies_placeable_cap_for(f, max)).saturating_sub(COPY_BYTES.load(Relaxed))
 }
 
+/// On small cards leave at least one minimum streaming reserve below the
+/// target before optional copies compete with the next texture upload. The
+/// ordinary cold-copy admission cap is 80% of budget, providing a separate
+/// refill threshold on typical small cards.
+fn copies_headroom_line(f: Figures) -> Option<u64> {
+    (f.budget != 0 && f.budget < SMALL_CARD).then(|| f.target().saturating_sub(RESERVE_LEAST))
+}
+
 /// Target bytes of placeable card/mapped copies to shed back to PC memory in
 /// `Host::sweep()`, or `0` when the card is not under copy-shedding pressure.
-pub(crate) fn copies_shed_target_for(f: Option<Figures>, pressure: u32) -> u64 {
+///
+/// `free`: the free space of the streamed textures' heaps. The next texture is
+/// put there, and it is in the card's use already, so on a small card it counts
+/// towards the room [`copies_headroom_line`] asks for: without that a card with
+/// its whole reserve free in those heaps gave up copies in use for a second one.
+pub(crate) fn copies_shed_target_for(f: Option<Figures>, pressure: u32, free: u64) -> u64 {
     const SHED_MIN: u64 = 64 << 20;
     const SHED_MAX: u64 = 512 << 20;
-    if let Some(excess) = f.filter(|f| f.budget != 0 && f.used > f.target()).map(|f| f.used - f.target()) {
+    if let Some(excess) = f
+        .filter(|f| f.budget != 0)
+        .and_then(|f| {
+            let line = copies_headroom_line(f).map_or(f.target(), |line| line.saturating_add(free).min(f.target()));
+            f.used.checked_sub(line)
+        })
+        .filter(|&excess| excess != 0)
+    {
         excess.clamp(SHED_MIN, SHED_MAX)
     } else if pressure >= CARD_OVER_MOST {
         SHED_MIN
@@ -1529,7 +1567,10 @@ fn copies_return_only_after_the_card_had_room_for_a_while() {
 
 /// Current byte target for shedding cold placeable card/mapped copies.
 pub(crate) fn copies_shed_target() -> u64 {
-    copies_shed_target_for(figures(), pressure_level())
+    // (the allocator's one spare heap is not counted, as in `pool_growth_room`)
+    let [heaps, taken] = crate::texheap::bytes().unwrap_or_default();
+    let free = heaps.saturating_sub(taken).saturating_sub(crate::texheap::block());
+    copies_shed_target_for(figures(), pressure_level(), free)
 }
 
 /// Whether a cold placeable copy of `bytes` may be placed in card memory under
@@ -1551,9 +1592,10 @@ fn fits_cold_at_used(s: Snapshot, used_before: u64, pending_pc: u64, bytes: u64,
     if copies_blocked_at(s.local, pressure) {
         return false;
     }
-    used_before
-        .checked_add(bytes)
-        .is_some_and(|total| total <= s.placement_cap_with_pending(used_before, pending_pc))
+    used_before.checked_add(bytes).is_some_and(|total| {
+        total <= s.placement_cap_with_pending(used_before, pending_pc)
+            && copies_headroom_line(s.local).is_none_or(|line| total <= line)
+    })
 }
 
 #[cfg(test)]
@@ -2797,9 +2839,9 @@ mod tests {
 
     #[test]
     fn a_refusal_the_budget_rises_for_is_no_shortage() {
-        assert_eq!(shortage(5, 3, false), 5);
-        assert_eq!(shortage(5, 3, true), 2, "those for room or at the commit limit stay");
-        assert_eq!(shortage(5, 5, true), 0);
+        assert_eq!(shortage([3, 2], false), 5);
+        assert_eq!(shortage([3, 2], true), 2, "those for room or at the commit limit stay");
+        assert_eq!(shortage([5, 0], true), 0);
     }
 
     #[test]
@@ -3566,6 +3608,67 @@ mod tests {
     }
 
     #[test]
+    fn two_player_texture_levels_leave_no_further_texture_detail_to_remove() {
+        for pressure in 0..=MOST_PRESSURE {
+            for band in 0..=3 {
+                assert_eq!(effective_drop(2, pressure, band), 2);
+            }
+        }
+        assert_eq!(effective_drop(0, 1, 0), 1);
+        assert_eq!(effective_drop(0, 1, 3), 0);
+    }
+
+    #[test]
+    fn an_over_target_burst_thins_far_textures_on_the_first_frame() {
+        // Reproduce a full pool with 263,865 refusals in one frame and an
+        // over-target card. The old controller waited eight frames even when
+        // the next seven had no refusals.
+        let burst = Sample { refused: 263_865, card_over: true };
+        let over = Sample { refused: 0, card_over: true };
+        let mut p = Pressure::default();
+        let (mut first_raise, mut legacy_first_raise, mut legacy_hot) = (None, None, 0);
+        for frame in 1..=RAISE_FRAMES {
+            let sample = if frame == 1 { burst } else { over };
+            if p.step(sample).is_some() && first_raise.is_none() {
+                first_raise = Some(frame);
+            }
+            // The previous controller required RAISE_FRAMES consecutive
+            // pressured frames for its first raise.
+            legacy_hot = if sample.refused > 0 || sample.card_over { legacy_hot + 1 } else { 0 };
+            if legacy_hot >= RAISE_FRAMES && legacy_first_raise.is_none() {
+                legacy_first_raise = Some(frame);
+            }
+        }
+        assert_eq!(legacy_first_raise, Some(8));
+        assert_eq!(first_raise, Some(1));
+        assert!(first_raise < legacy_first_raise);
+        assert!(p.level <= CARD_OVER_MOST, "a burst cannot thin the nearest bands");
+        assert_eq!(adaptive_drop(1, 3), 0, "nearest textures remain at their chosen detail");
+    }
+
+    #[test]
+    fn a_burst_without_card_pressure_still_needs_sustained_refusals() {
+        let mut p = Pressure::default();
+        let burst = Sample { refused: 263_865, card_over: false };
+        assert_eq!(p.step(burst), None);
+        assert!(run(&mut p, CALM, RAISE_FRAMES).is_empty());
+        assert_eq!(p.level, 0);
+        let mut p = Pressure::default();
+        assert_eq!(run(&mut p, Sample { refused: 1, card_over: true }, RAISE_FRAMES - 1), []);
+        assert_eq!(p.level, 0, "small refusals do not trigger the fast path");
+        assert_eq!(p.step(Sample { refused: 1, card_over: true }), Some(1));
+    }
+
+    #[test]
+    fn elastic_budget_refusals_cannot_trigger_the_burst_path() {
+        let mut p = Pressure::default();
+        let sample = Sample { refused: shortage([263_865, 0], true), card_over: false };
+        assert!(run(&mut p, sample, RAISE_FRAMES * 2).is_empty());
+        assert_eq!(p.level, 0);
+        assert_eq!(shortage([263_865, 2], true), 2, "room and commit refusals still count");
+    }
+
+    #[test]
     fn calm_lowers_one_level_per_calm_down_to_zero() {
         let mut p = Pressure::default();
         assert_eq!(run(&mut p, PRESSED, RAISE_FRAMES * MOST_PRESSURE), [1, 2, 3, 4]);
@@ -4211,7 +4314,7 @@ mod tests {
             assert_eq!(copies_card_cap_for(f, card_most), card_most);
             assert_eq!(copies_mapped_cap_for(f, mapped_most), mapped_most);
             assert_eq!(copies_placeable_cap_for(f, placeable_most), placeable_most);
-            assert_eq!(copies_shed_target_for(Some(f), 0), 0);
+            assert_eq!(copies_shed_target_for(Some(f), 0, 0), 0);
             assert!(may_place_at(s, 0, 64 * MB, 0, placeable_most - 64 * MB));
             // Exact 80% placement cap parity with 390b460b when used <= target().
             let cap80 = budget / 10 * 8;
@@ -4247,14 +4350,70 @@ mod tests {
         assert!(copies_blocked_at(Figures { used: f8.budget + 1, ..f8 }, 0));
         assert!(copies_blocked_at(f8, MOST_PRESSURE));
 
-        // Shed target scales with overrun past target and pressure >= CARD_OVER_MOST.
-        assert_eq!(copies_shed_target_for(Some(Figures { used: f8.target(), ..f8 }), 0), 0);
-        assert_eq!(copies_shed_target_for(Some(Figures { used: f8.target(), ..f8 }), CARD_OVER_MOST), 64 * MB);
-        assert_eq!(copies_shed_target_for(Some(Figures { used: f8.target() + 16 * MB, ..f8 }), 0), 64 * MB);
-        assert_eq!(copies_shed_target_for(Some(Figures { used: f8.target() + 200 * MB, ..f8 }), 0), 200 * MB);
-        assert_eq!(copies_shed_target_for(Some(Figures { used: f8.target() + 900 * MB, ..f8 }), 0), 512 * MB);
-        assert_eq!(copies_shed_target_for(None, CARD_OVER_MOST), 64 * MB);
-        assert_eq!(copies_shed_target_for(None, 0), 0);
+        // Shed toward the headroom line on small cards, bounded per sweep.
+        assert_eq!(copies_shed_target_for(Some(Figures { used: f8.target(), ..f8 }), 0, 0), 256 * MB);
+        assert_eq!(copies_shed_target_for(Some(Figures { used: f8.target(), ..f8 }), CARD_OVER_MOST, 0), 256 * MB);
+        assert_eq!(copies_shed_target_for(Some(Figures { used: f8.target() + 16 * MB, ..f8 }), 0, 0), 272 * MB);
+        assert_eq!(copies_shed_target_for(Some(Figures { used: f8.target() + 200 * MB, ..f8 }), 0, 0), 456 * MB);
+        assert_eq!(copies_shed_target_for(Some(Figures { used: f8.target() + 900 * MB, ..f8 }), 0, 0), 512 * MB);
+        assert_eq!(copies_shed_target_for(None, CARD_OVER_MOST, 0), 64 * MB);
+        assert_eq!(copies_shed_target_for(None, 0, 0), 0);
+    }
+
+    #[test]
+    fn small_cards_shed_before_target_and_refill_below_the_shed_line() {
+        for gib in [4, 6, 8] {
+            let budget = gib * GB;
+            let f = Figures { budget, system: budget, used: 0 };
+            let line = f.target() - 256 * MB;
+            assert_eq!(copies_headroom_line(f), Some(line));
+            assert_eq!(copies_shed_target_for(Some(Figures { used: line, ..f }), 0, 0), 0);
+            assert_eq!(copies_shed_target_for(Some(Figures { used: line + 1, ..f }), 0, 0), 64 * MB);
+            assert_eq!(copies_shed_target_for(Some(Figures { used: line + 128 * MB, ..f }), 0, 0), 128 * MB);
+            // Once the shed bytes have retired, the next sweep has no work.
+            assert_eq!(copies_shed_target_for(Some(Figures { used: line - 1, ..f }), 0, 0), 0);
+            // Normal cold admissions stop at 80%, below the shedding line.
+            let cap = budget / 10 * 8;
+            assert!(cap < line);
+            assert!(fits_cold_at_used(local_sample(budget, cap - MB), cap - MB, 0, MB, 0));
+            assert!(!fits_cold_at_used(local_sample(budget, cap - MB), cap - MB, 0, MB + 1, 0));
+        }
+        for gib in [12, 16] {
+            let budget = gib * GB;
+            let f = Figures { budget, system: budget, used: 0 };
+            assert_eq!(copies_headroom_line(f), None);
+            assert_eq!(copies_shed_target_for(Some(Figures { used: f.target(), ..f }), 0, 0), 0);
+            assert_eq!(copies_shed_target_for(Some(Figures { used: f.target() + 128 * MB, ..f }), 0, 0), 128 * MB);
+        }
+        assert_eq!(copies_headroom_line(Figures { budget: 0, system: 0, used: 0 }), None);
+    }
+
+    /// The room the next textures need is asked for once: what the textures' heaps have free of it
+    /// is not asked of the copies again. Past the target the copies go as on any card.
+    #[test]
+    fn free_space_in_the_texture_heaps_is_part_of_the_copies_headroom() {
+        for budget in [4 * GB, 6 * GB, 7178 * MB, 8 * GB] {
+            let target = Figures { budget, system: budget, used: 0 }.target();
+            let shed = |used: u64, free: u64| copies_shed_target_for(Some(Figures { budget, system: budget, used }), 0, free);
+            assert_eq!(shed(target, 0), 256 * MB);
+            assert_eq!(shed(target, 100 * MB), 156 * MB);
+            assert_eq!(shed(target, 256 * MB), 0, "a budget of {} MB", budget / MB);
+            assert_eq!(shed(target, 448 * MB), 0);
+            assert_eq!(shed(target + 200 * MB, 448 * MB), 200 * MB);
+        }
+        let large = Figures { budget: 16 * GB, system: 16 * GB, used: 0 };
+        let past = Figures { used: large.target() + 200 * MB, ..large };
+        assert_eq!(copies_shed_target_for(Some(past), 0, GB), 200 * MB, "a large card's line is its target");
+    }
+
+    #[test]
+    fn cold_copies_respect_headroom_even_when_the_80_percent_cap_is_higher() {
+        let budget = GB;
+        let f = Figures { budget, system: budget, used: 0 };
+        let line = copies_headroom_line(f).expect("known small card");
+        let s = local_sample(budget, line - MB);
+        assert!(fits_cold_at_used(s, line - MB, 0, MB, 0));
+        assert!(!fits_cold_at_used(s, line - MB, 0, MB + 1, 0));
     }
 
     #[test]

@@ -1398,7 +1398,7 @@ fn with_size(s: &State, opt: &super::Opt, pick: Option<usize>, text: String) -> 
         }
         "upscaler_mode" => {
             let r = match &opt.env {
-                Some((_, v)) => *v,
+                Some((_, v, _)) => *v,
                 None => pick.map_or(0.5, |i| opt.def.choices[i].value),
             };
             Some(upscaler_size((w, h), r))
