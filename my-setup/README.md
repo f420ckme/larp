@@ -1,21 +1,21 @@
-# Meine LarpCity-Einstellungen
+# My LarpCity setup
 
-Fork von [larpcity/larp](https://git.larpcity.xyz/larpcity/larp), Stand **v1.4.0** (`ebb48959`), Lizenz GPL-3.0-or-later (siehe `LICENSE`).
-Der Programmcode ist unverändert; ergänzt ist nur dieser Ordner. Spieldateien sind nicht enthalten.
+Fork of [larpcity/larp](https://git.larpcity.xyz/larpcity/larp) at **v1.4.0** (`ebb48959`), licensed GPL-3.0-or-later (see `LICENSE`).
+The program code is unchanged. This folder (`my-setup/`) is the only addition. No game files are included.
 
-Getestet auf: RTX 2060 12 GB, 16 GB RAM, Windows 11, Start als **Series S**.
+Tested on: RTX 2060 12 GB, 16 GB RAM, Windows 11, started as **Series S**.
 
-## Einrichten
+## Setup
 
-1. Offizielles v1.4.0-Paket von <https://git.larpcity.xyz/larpcity/larp/releases> entpacken.
-2. `configure.cmd` ausführen und den eigenen Spielordner wählen.
-3. Bei beendetem Spiel kopieren:
+1. Download the official v1.4.0 package from <https://git.larpcity.xyz/larpcity/larp/releases> and extract it.
+2. Run `configure.cmd` and pick your own game folder.
+3. With the game closed, copy:
 
-| Datei | Ziel im Ordner `Larp\` |
+| File | Destination in the `Larp\` folder |
 |---|---|
 | `controls.ini` | `controls.ini` |
 | `options.ini` | `options.ini` |
 | `user.env` | `user.env` |
-| `settings.ini` | `data\<Titel-ID>\settings.ini` (hier `7952987A`) |
+| `settings.ini` | `data\<title-id>\settings.ini` (here `7952987A`) |
 
-4. `series-s.cmd` starten. Am grauen Startbildschirm **Enter** drücken.
+4. Start `series-s.cmd`. On the grey start screen, press **Enter**.
