@@ -171,7 +171,8 @@ pub(crate) fn srv<'a>(
         }
         // SAFETY: a live buffer and a slot of a heap of ours.
         unsafe { device.CreateShaderResourceView(buffer, Some(desc), at) };
-        crate::shows::wrote(at, Some(buffer), "as a buffer view");
+        crate::shows::noted(at, Some(buffer), "as a buffer view");
+        crate::lab::timed(crate::lab::TWIN, || twin(device, buffer, desc, at));
         return Some(buffer);
     };
     // SAFETY: the caller's view is a buffer's.
@@ -202,9 +203,146 @@ pub(crate) fn srv<'a>(
         });
     }
     finish_srv(made, buffer, |shown| match shown {
-        Some(_) => crate::shows::wrote(at, shown, "as a buffer view"),
+        Some(buffer) => {
+            crate::shows::noted(at, shown, "as a buffer view");
+            crate::lab::timed(crate::lab::TWIN, || twin(device, buffer, desc, at));
+        }
         None => crate::descriptor::host::null_buffer_view(device, at),
     })
+}
+
+/// The view heaps whose lists' slots have twins (`LARP_WIDE_VIEWS`): where the first such slot (the
+/// null slot that ends the title's) and the end of them are written, and how far on a slot's twin is.
+static TWINS: std::sync::OnceLock<Twins> = std::sync::OnceLock::new();
+
+/// The slots with twins of the view heap lists name views in (the one made first), and which of their
+/// twins show bytes now, a bit each.
+struct Twins {
+    from: usize,
+    to: usize,
+    step: usize,
+    far: usize,
+    shown: Vec<std::sync::atomic::AtomicU64>,
+}
+
+impl Twins {
+    /// Says whether the twin of the slot at `at` shows bytes; whether it did before.
+    fn show(&self, at: usize, shows: bool) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let slot = (at - self.from) / self.step;
+        let (word, bit) = (&self.shown[slot / 64], 1u64 << (slot % 64));
+        if shows {
+            return word.fetch_or(bit, Relaxed) & bit != 0;
+        }
+        word.load(Relaxed) & bit != 0 && word.fetch_and(!bit, Relaxed) & bit != 0
+    }
+}
+
+/// The lists' slots `first..end` of a view heap written at `cpu` in steps of `step` have twins, null as
+/// the heap's other slots so far. Nothing without `LARP_WIDE_VIEWS`.
+pub(crate) fn use_twins(cpu: usize, step: usize, first: u32, end: u32) {
+    if !larp_shader::emit::wide_views() {
+        return;
+    }
+    let far = larp_shader::emit::WIDE_VIEW_STEP;
+    let at = |slot: u32| cpu + slot as usize * step;
+    tracing::info!(first, end, far, "wide views (LARP_WIDE_VIEWS): raw buffer views of lists have twins of 16-byte elements");
+    let shown = (first..end).step_by(64).map(|_| std::sync::atomic::AtomicU64::new(0)).collect();
+    if TWINS.set(Twins { from: at(first), to: at(end), step, far: far as usize * step, shown }).is_err() {
+        tracing::warn!("wide views: a second view heap has no twins, whole vectors read through its lists are zeros");
+    }
+}
+
+/// Where the twin of the view at `at` is written, if it is a slot that has one.
+#[inline]
+fn twin_of(at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(&'static Twins, D3D12_CPU_DESCRIPTOR_HANDLE)> {
+    let twins = TWINS.get()?;
+    (twins.from..twins.to).contains(&at.ptr).then_some((twins, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: at.ptr + twins.far }))
+}
+
+/// The slot at `at` now shows something other than a raw shader view: its twin reads zeros, as such a
+/// slot does through a raw handle, and shows no buffer the slot no longer holds.
+pub(crate) fn no_twin(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    let Some((twins, twin)) = twin_of(at) else { return };
+    // (All are null from the start.)
+    if !twins.show(at.ptr, false) {
+        return;
+    }
+    let Some(host) = crate::host::host() else { return };
+    let none = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_SRV { NumElements: 1, StructureByteStride: 16, ..Default::default() },
+        },
+        ..Default::default()
+    };
+    // SAFETY: a slot of our heap; a null resource is allowed with a desc.
+    crate::lab::timed(crate::lab::NO_TWIN, || unsafe { host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&none), twin) });
+}
+
+/// The bytes the raw view `desc` of `buffer`, just written at `at`, shows, once more as elements of 16
+/// bytes in the slot's twin, for the loads of whole vectors `larp_shader` reads there
+/// (`LARP_WIDE_VIEWS`). A typed view has none: its slot's twin reads zeros.
+fn twin(device: &ID3D12Device, buffer: &ID3D12Resource, desc: &D3D12_SHADER_RESOURCE_VIEW_DESC, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    let Some((twins, to)) = twin_of(at) else { return };
+    // SAFETY: the caller's view is a buffer's.
+    let raw = unsafe { desc.Anonymous.Buffer };
+    if raw.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 == 0 || !raw.FirstElement.is_multiple_of(4) {
+        return no_twin(at);
+    }
+    let first = raw.FirstElement / 4;
+    let mut count = raw.NumElements.div_ceil(4);
+    if !raw.NumElements.is_multiple_of(4) {
+        // The last element holds bytes past the view's end, which must be the buffer's.
+        // SAFETY: a live buffer.
+        let width = unsafe { buffer.GetDesc() }.Width;
+        if (first + u64::from(count)) * 16 > width {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    width,
+                    end = (raw.FirstElement + u64::from(raw.NumElements)) * 4,
+                    "wide views: a view that ends off 16 bytes at its buffer's end, its last dwords read zeros in whole vectors (said once)"
+                );
+            });
+            count -= 1;
+        }
+    }
+    if count == 0 {
+        return no_twin(at);
+    }
+    twins.show(at.ptr, true);
+    let view = D3D12_BUFFER_SRV { FirstElement: first, NumElements: count, StructureByteStride: 16, Flags: D3D12_BUFFER_SRV_FLAG_NONE };
+    if let Some(by_offset) = by_offset(device) {
+        let by_bytes = Desc {
+            format: DXGI_FORMAT(0),
+            dimension: BYTE_OFFSET,
+            mapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            offset: first * 16,
+            size: u64::from(count) * 16,
+            stride: 16,
+            flags: view.Flags,
+        };
+        // SAFETY: the device's own method, a live buffer, a slot of a heap of ours.
+        let made = unsafe { (by_offset.create)(by_offset.device.as_raw(), buffer.as_raw(), &by_bytes, to) };
+        if made.is_err() {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(error = %windows::core::Error::from(made), first, count, "wide views: a twin refused, it reads zeros (said once)");
+            });
+            no_twin(at);
+        }
+        return;
+    }
+    let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: view },
+        ..Default::default()
+    };
+    // SAFETY: a live buffer and a slot of a heap of ours; the view ends where the raw one does (or in its buffer).
+    unsafe { device.CreateShaderResourceView(buffer, Some(&desc), to) };
 }
 
 // A failed TryCreate need not overwrite a reused slot. Clear it before

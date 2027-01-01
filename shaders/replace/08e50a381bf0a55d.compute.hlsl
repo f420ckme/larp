@@ -84,6 +84,7 @@
 //   and site 3's nearest front t depend on that order as the console's own do.
 
 #include "view_heap_layout.hlsli"
+#include "sound_rays.hlsli"
 
 static uint _591;
 static bool _19957;
@@ -783,7 +784,7 @@ void comp_main()
                                         {
                                             RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
                                             RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-                                            rq.TraceRayInline(scene0, RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, _800, rq_ray);
+                                            rq.TraceRayInline(scene0, RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, sound_mask(_800, rq_ray), sound_ray(rq_ray));
                                             while (rq.Proceed())
                                             {
                                                 // The title's stop (console 0x1E4C, v_cmp_le_u32 s67, v21; s67 = cb +0x1AC, _1005): a lane whose count has
@@ -2489,7 +2490,7 @@ void comp_main()
                                         {
                                             RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
                                             RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-                                            rq.TraceRayInline(scene0, RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, _800, rq_ray);
+                                            rq.TraceRayInline(scene0, RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, sound_mask(_800, rq_ray), sound_ray(rq_ray));
                                             while (rq.Proceed())
                                             {
                                                 // The title's stop (console 0x35B4, v_cmp_le_u32 s67, v21; s67 = cb +0x1AC, _1005): a lane whose count has
@@ -5269,7 +5270,7 @@ void comp_main()
                                             {
                                                 RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
                                                 RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-                                                rq.TraceRayInline(scene1, RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 255u, rq_ray);
+                                                rq.TraceRayInline(scene1, RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, sound_mask(255u, rq_ray), sound_ray(rq_ray));
                                                 while (rq.Proceed())
                                                 {
                                                     // The title's stop (console 0x61B4, v_cmp_le_u32 s67, v31; s67 = cb +0x1AC, _1005): a lane whose count has

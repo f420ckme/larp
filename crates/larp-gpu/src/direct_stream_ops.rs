@@ -213,12 +213,27 @@ fn wait_for_with(
     false
 }
 
+/// Staging buffers are made in steps of this many bytes.
+const STAGING_STEP: u64 = 1 << 20;
+
+/// A buffer in the card's memory that textures pass through on their way to
+/// the PC's memory ([`ReadbackTicket::record_staged`]).
+struct Staging {
+    buffer: ID3D12Resource,
+    size: u64,
+}
+
 /// Dedicated timeline so unrelated uploads do not inherit a readback wait.
 pub(crate) struct AsyncReadbackCopy {
     copy_queue: ID3D12CommandQueue,
     pub(crate) fence: ID3D12Fence,
     wait_event: PersistentEvent,
     pool: Arc<CopyPool<CopyPair>>,
+    /// As `pool`: a buffer is free again once the ticket that read it has landed.
+    staging: Arc<CopyPool<Staging>>,
+    /// The most bytes one ticket has asked for. Every staging buffer is made
+    /// that large, so that any of them serves any ticket.
+    staging_size: AtomicU64,
 }
 
 impl AsyncReadbackCopy {
@@ -250,8 +265,24 @@ impl AsyncReadbackCopy {
                 fence,
                 wait_event,
                 pool: Arc::new(CopyPool::default()),
+                staging: Arc::new(CopyPool::default()),
+                staging_size: AtomicU64::new(0),
             })
         }
+    }
+
+    /// A staging buffer of at least `size` bytes that no copy in the air uses.
+    fn lease_staging(&self, host: &Host, size: u64) -> Option<CopyLease<Staging>> {
+        let size = size.next_multiple_of(STAGING_STEP);
+        let size = self.staging_size.fetch_max(size, Ordering::Relaxed).max(size);
+        // SAFETY: a plain query of the host-owned COPY timeline.
+        let completed = unsafe { self.fence.GetCompletedValue() };
+        // (One made for less is let go: the card is done with it.)
+        let staging = match self.staging.take(completed).filter(|s| s.size >= size) {
+            Some(staging) => staging,
+            None => Staging { buffer: host.uav_buffer(crate::hostmem::Pool::Bind, size)?, size },
+        };
+        Some(CopyLease::new(Arc::clone(&self.staging), staging))
     }
 
     /// Waits for the COPY timeline to reach `value` (or report device removal
@@ -334,6 +365,9 @@ fn pending(target: u64, completed: u64) -> Option<u64> {
 /// Owned by Sent then Flight, including the allocator until the COPY signal lands.
 pub(crate) struct ReadbackTicket {
     lease: Arc<CopyLease<CopyPair>>,
+    /// What the producer's lists fill and the COPY list reads
+    /// ([`ReadbackTicket::record_staged`]).
+    staging: Option<CopyLease<Staging>>,
     pub(crate) copy_fence_value: u64,
 }
 
@@ -351,8 +385,30 @@ impl ReadbackTicket {
         unsafe { pair.list.Close()? };
         Ok(Self {
             lease: Arc::new(CopyLease::new(Arc::clone(&lane.pool), pair)),
+            staging: None,
             copy_fence_value,
         })
+    }
+
+    /// [`ReadbackTicket::record`] for copies that pass through `size` bytes in
+    /// the card's memory: the producer's lists write them into the buffer
+    /// `record` is given ([`ReadbackTicket::staging`]), the COPY list reads it.
+    pub(crate) fn record_staged(
+        host: &Host,
+        lane: &AsyncReadbackCopy,
+        copy_fence_value: u64,
+        size: u64,
+        record: impl FnOnce(&ID3D12GraphicsCommandList, &ID3D12Resource),
+    ) -> Option<Self> {
+        let staging = lane.lease_staging(host, size)?;
+        let buffer = &staging.pair_ref().buffer;
+        let mut ticket = Self::record(&host.device, lane, copy_fence_value, |list| record(list, buffer)).ok()?;
+        ticket.staging = Some(staging);
+        Some(ticket)
+    }
+
+    pub(crate) fn staging(&self) -> Option<&ID3D12Resource> {
+        self.staging.as_ref().map(|s| &s.pair_ref().buffer)
     }
 
     #[cfg(test)]
@@ -377,6 +433,9 @@ impl ReadbackTicket {
         );
         if result.is_ok() {
             self.lease.mark_sent(self.copy_fence_value);
+            if let Some(staging) = &self.staging {
+                staging.mark_sent(self.copy_fence_value);
+            }
         }
         result
     }

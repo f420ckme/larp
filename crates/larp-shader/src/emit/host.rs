@@ -226,7 +226,8 @@ impl Host {
                 let cbvs = s.root_cbvs.iter().map(|&r| (r, 0));
                 // (Table buffer views bound as root views are root SRVs at
                 // registers of their own.)
-                let srvs = s.root_srvs.iter().copied().chain(s.promoted_srvs.iter().map(|p| p.register)).map(|r| (r, 1));
+                let promoted = s.promoted_srvs.iter().map(|p| (p.register, u8::from(p.register < super::PROMOTED_CBV_BASE)));
+                let srvs = s.root_srvs.iter().map(|&r| (r, 1)).chain(promoted);
                 cbvs.chain(srvs).chain(s.root_uavs.iter().map(|&r| (r, 2)))
             })
             .collect();

@@ -26,8 +26,16 @@ pub(crate) use on::shown_object;
 
 /// The descriptor at `at` was written by `by`: a view of `object`, or one
 /// of no host object (a null view, a constant view, a structure's).
+/// Not for a buffer's shader view, whose maker sees to the slot's twin itself ([`noted`]).
 #[inline]
 pub(crate) fn wrote(at: D3D12_CPU_DESCRIPTOR_HANDLE, object: Option<&ID3D12Resource>, by: &'static str) {
+    crate::byteviews::no_twin(at);
+    noted(at, object, by);
+}
+
+/// [`wrote`], of a slot whose twin (`crate::byteviews`) is seen to.
+#[inline]
+pub(crate) fn noted(at: D3D12_CPU_DESCRIPTOR_HANDLE, object: Option<&ID3D12Resource>, by: &'static str) {
     #[cfg(feature = "diagnostics")]
     on::wrote(at.ptr, object, by);
     #[cfg(not(feature = "diagnostics"))]

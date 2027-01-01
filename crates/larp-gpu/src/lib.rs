@@ -51,6 +51,7 @@ mod askwhy;
 mod texheap;
 mod barrier_compiler;
 mod barriers;
+mod lab;
 mod direct_stream_ops;
 mod byteviews;
 /// A hardware/capability report for `larp gpu-report`: adapter, D3D12 tiers,
@@ -190,6 +191,7 @@ mod texlevels;
 pub mod nvheap;
 pub mod tdr;
 mod texture;
+mod tickpace;
 mod timeleft;
 mod titleviews;
 mod twinsides;

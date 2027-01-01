@@ -2917,7 +2917,7 @@ const MINE: [(usize, *const ()); 56] = [
     (33, super::ignored_state as *const ()),
     (34, super::ignored_state as *const ()),
     (73, super::ignored_state as *const ()),
-    (124, super::ignored_state as *const ()),
+    (124, super::shading_rate as *const ()),
 ];
 
 #[cfg(test)]
@@ -3327,13 +3327,14 @@ mod table_tests {
     /// Methods of the list table that a list written down may keep as they
     /// are: they do not touch the list's host side, or only for PIX (a
     /// front list has no host list, so its markers are logged only).
-    fn kept_as_is() -> [*const (); 11] {
+    fn kept_as_is() -> [*const (); 12] {
         [
             super::super::list_query as *const (),
             super::super::list_release as *const (),
             object::parent_device as *const (),
             super::super::list_type as *const (),
             super::super::ignored_state as *const (),
+            super::super::shading_rate as *const (),
             super::super::driver_hint as *const (),
             super::super::set_marker as *const (),
             super::super::begin_event as *const (),

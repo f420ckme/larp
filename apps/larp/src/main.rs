@@ -783,6 +783,8 @@ fn main() -> Result<()> {
             let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
             if let Some(host) = host {
                 advisor::check(read.as_ref(), own_exe.as_deref());
+                // SAFETY: before the first mod and the title; no thread of ours touches the environment here.
+                unsafe { larp_hle::shopsave::offer() };
                 mods::load_all(host);
             }
             #[cfg(feature = "diagnostics")]

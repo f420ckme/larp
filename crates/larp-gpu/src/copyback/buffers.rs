@@ -194,6 +194,9 @@ pub(crate) struct Kept {
     /// The frame the last copy that has run was sent in, plus one (0:
     /// none has run).
     ran_sent: AtomicU64,
+    /// The COPY queue's last write of the buffer, by the value signalled
+    /// behind it ([`written_by`]); 0 if the last write was another queue's.
+    copy_queue: AtomicU64,
     /// The frame the check last judged a read of it in, plus one.
     #[cfg(feature = "diagnostics")]
     checked: AtomicU64,
@@ -383,6 +386,7 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
         footprint,
         in_air: Mutex::default(),
         ran_sent: AtomicU64::new(0),
+        copy_queue: AtomicU64::new(0),
         #[cfg(feature = "diagnostics")]
         checked: AtomicU64::new(0),
     });
@@ -484,19 +488,61 @@ fn note_written(
     }
 }
 
+/// The least bytes worth the way over the COPY queue ([`staged`]).
+const STAGED_LEAST: u64 = 256 << 10;
+
+/// Where the copies of `work` lie in one buffer in the card's memory on their
+/// way to their own, each at an offset a texture copy may write, and the bytes
+/// of all; `None` for so few that the way over the COPY queue is no gain.
+pub(super) fn staged(work: &[Back]) -> Option<(Vec<u64>, u64)> {
+    let mut end = 0u64;
+    let at = work
+        .iter()
+        .map(|Back(k, _, _)| {
+            let at = end.next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT));
+            end = at + k.size;
+            at
+        })
+        .collect();
+    (end >= STAGED_LEAST).then_some((at, end))
+}
+
+/// The second step of the copies [`record`] put at `at` in `staging`: on the
+/// COPY queue's `list`, from there into each one's own buffer.
+pub(super) fn record_landing(list: &ID3D12GraphicsCommandList, work: &[Back], staging: &ID3D12Resource, at: &[u64]) {
+    for (Back(k, _, _), &from) in work.iter().zip(at) {
+        // SAFETY: an open list; both buffers are live (the work and the
+        // ticket hold them), and hold the range ([`staged`]).
+        unsafe { list.CopyBufferRegion(&k.buffer, 0, staging, from, k.size) };
+    }
+}
+
+/// The copies of `work` are recorded: for the COPY queue, which signals
+/// `copy_queue` behind them, or for the queue of the submission. What that
+/// one waits for on the COPY queue's fence first, so that an older copy into
+/// one of the buffers does not land behind the new one (0: nothing).
+pub(super) fn written_by(work: &[Back], copy_queue: Option<u64>) -> u64 {
+    let before = work.iter().map(|Back(k, _, _)| k.copy_queue.swap(copy_queue.unwrap_or(0), Relaxed)).max();
+    if copy_queue.is_some() { 0 } else { before.unwrap_or(0) }
+}
+
 /// Records the copies of `work` ([`written`]) into `list`: each host
-/// texture's subresource 0 into its buffer. The textures are in the copy
-/// source state (`super::behind`'s barriers).
-pub(super) fn record(list: &ID3D12GraphicsCommandList, work: &[Back]) {
-    for Back(k, copy, _) in work {
+/// texture's subresource 0 into its buffer, or into the buffer of `staging`
+/// at the offset there ([`staged`]). The textures are in the copy source
+/// state (`super::behind`'s barriers).
+pub(super) fn record(list: &ID3D12GraphicsCommandList, work: &[Back], staging: Option<(&ID3D12Resource, &[u64])>) {
+    for (i, Back(k, copy, _)) in work.iter().enumerate() {
+        let (buffer, offset) = staging.map_or((&k.buffer, 0), |(buffer, at)| (buffer, at[i]));
+        let mut footprint = k.footprint;
+        footprint.Offset += offset;
         // SAFETY: an open list; the buffer and the texture are live (the
         // map and the work hold them; a released buffer is retired past
-        // this submission).
+        // this submission; the submission's ticket holds a staging buffer).
         unsafe {
             let dst = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::transmute_copy(&k.buffer),
+                pResource: std::mem::transmute_copy(buffer),
                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: k.footprint },
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
             };
             let src = D3D12_TEXTURE_COPY_LOCATION {
                 pResource: std::mem::transmute_copy(&copy.texture),
@@ -881,6 +927,7 @@ pub(crate) mod tests {
             footprint: Default::default(),
             in_air: Mutex::default(),
             ran_sent: AtomicU64::new(0),
+            copy_queue: AtomicU64::new(0),
             #[cfg(feature = "diagnostics")]
             checked: AtomicU64::new(0),
         })
@@ -935,6 +982,40 @@ pub(crate) mod tests {
         list.land_readbacks_for_test();
         assert_eq!(source.strong_count(), 0);
         assert_eq!(k.ran_sent.load(Relaxed), 8);
+    }
+
+    fn back_of(size: u64) -> Back {
+        let mut k = readback_buffer();
+        Arc::get_mut(&mut k).expect("fresh fixture").size = size;
+        Back(k, crate::resource::copyback_tests::host_texture(), UNSENT)
+    }
+
+    #[test]
+    fn staged_copies_lie_apart_where_a_texture_copy_may_write() {
+        assert!(staged(&[]).is_none());
+        assert!(staged(&[back_of(STAGED_LEAST - 1)]).is_none(), "too few bytes for the second step");
+        let sizes = [65_000, 1, 512, STAGED_LEAST];
+        let (at, end) = staged(&sizes.map(back_of)).expect("enough bytes");
+        assert_eq!(at, [0, 65_024, 65_536, 66_048]);
+        assert_eq!(end, 66_048 + STAGED_LEAST);
+        for (i, &from) in at.iter().enumerate() {
+            assert!(from.is_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT)));
+            assert!(from + sizes[i] <= at.get(i + 1).copied().unwrap_or(end));
+        }
+    }
+
+    /// A copy on the submission's own queue waits for the last one the COPY
+    /// queue was given into the same buffer, once; copies on the COPY queue
+    /// run in its order.
+    #[test]
+    fn a_copy_waits_for_the_copy_queues_last_write_of_its_buffer() {
+        let work = [back_of(1), back_of(1)];
+        assert_eq!(written_by(&work, None), 0);
+        assert_eq!(written_by(&work[..1], Some(7)), 0);
+        assert_eq!(written_by(&work[..1], Some(9)), 0);
+        assert_eq!(written_by(&work[1..], None), 0, "another buffer");
+        assert_eq!(written_by(&work, None), 9);
+        assert_eq!(written_by(&work, None), 0, "waited for already");
     }
 
     fn tex_desc(dimension: D3D12_RESOURCE_DIMENSION, mips: u16, depth_or_array: u16) -> D3D12_RESOURCE_DESC {

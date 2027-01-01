@@ -226,7 +226,7 @@ pub(crate) fn dispatch(list: &HostList, cursor: &mut ScratchCursor, groups: [u32
     }
     let phase = if mode == Mode::Skinning { PHASE.get() } else { None };
     if wanted(mode, phase, groups) {
-        let done = indirect(list, cursor, crate::draw::split_signature().as_ref(), groups);
+        let done = indirect(list, cursor, crate::draw::split_signature(), groups);
         count(if done { TITLE } else { PLAIN });
         if done {
             return;
@@ -243,7 +243,7 @@ pub(crate) struct OwnPass<'a> {
     list: &'a HostList,
     cursor: ScratchCursor,
     /// None where the run's dispatches stay direct.
-    signature: Option<ID3D12CommandSignature>,
+    signature: Option<&'static ID3D12CommandSignature>,
 }
 
 impl<'a> OwnPass<'a> {
@@ -254,14 +254,14 @@ impl<'a> OwnPass<'a> {
         Self::with(list, signature)
     }
 
-    fn with(list: &'a HostList, signature: Option<ID3D12CommandSignature>) -> Self {
+    fn with(list: &'a HostList, signature: Option<&'static ID3D12CommandSignature>) -> Self {
         Self { list, cursor: ScratchCursor::default(), signature }
     }
 
     /// Records a dispatch of `x` groups; the list has everything set.
     pub(crate) fn dispatch(&mut self, x: u32) {
         if self.signature.is_some() && x != 0 {
-            let done = indirect(self.list, &mut self.cursor, self.signature.as_ref(), [x, 1, 1]);
+            let done = indirect(self.list, &mut self.cursor, self.signature, [x, 1, 1]);
             count(if done { OWN } else { PLAIN });
             if done {
                 return;
@@ -412,7 +412,7 @@ mod tests {
         let _guard = COUNTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let f = fixture();
         {
-            let mut pass = OwnPass::with(&f.0, Some(no_signature()));
+            let mut pass = OwnPass::with(&f.0, Some(Box::leak(Box::new(no_signature()))));
             pass.dispatch(9);
             pass.dispatch(4);
             pass.dispatch(0);

@@ -4050,6 +4050,7 @@ pub(crate) fn record_buffer_wait(list: &HostList, wait: Wait, resources: &[&ID3D
 /// Order the clamp's output for ExecuteIndirect. The dispatch already
 /// consumed the pending RT wait. Budget updates are atomic across clamps.
 pub(crate) fn clamp_after(list: &HostList, dst: &ID3D12Resource) {
+    crate::lab::add(crate::lab::CLAMP, 1);
     if list.pending_barriers.is_lazy() {
         let g = Wait::ClampAfter.global();
         clamp_after_lazy(list, dst, narrow_buffers() && host_buffer_allows(dst, g));
@@ -4083,6 +4084,13 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
 /// One group per nonempty kind. The list retains the buffers.
 fn record_with_buffers(list7: &ID3D12GraphicsCommandList7, globals: &[Global], buffers: &[BufferBarrier], textures: &[Texture]) {
     use windows::Win32::Graphics::Direct3D12::*;
+    let kept: Vec<Texture>;
+    let (globals, buffers, textures) = if crate::lab::mode(4) {
+        kept = textures.iter().filter(|t| t.layout[0] != t.layout[1]).copied().collect();
+        (&[][..], &[][..], &kept[..])
+    } else {
+        (globals, buffers, textures)
+    };
     let mut groups = [D3D12_BARRIER_GROUP::default(); 3];
     let mut count = 0;
     if !globals.is_empty() {
@@ -4112,6 +4120,19 @@ fn record_with_buffers(list7: &ID3D12GraphicsCommandList7, globals: &[Global], b
     if count == 0 {
         return;
     }
+    crate::lab::add(crate::lab::CALLS, 1);
+    crate::lab::add(crate::lab::GLOBALS, globals.len());
+    crate::lab::add(crate::lab::BUFFERS, buffers.len());
+    crate::lab::add(crate::lab::TEXTURES, textures.len());
+    crate::lab::barrier(
+        globals
+            .iter()
+            .map(|g| (0, g.sync, g.access))
+            .chain(buffers.iter().map(|b| {
+                (1, [b.SyncBefore.0 as u32, b.SyncAfter.0 as u32], [b.AccessBefore.0 as u32, b.AccessAfter.0 as u32])
+            }))
+            .chain(textures.iter().map(|t| (2, t.sync, t.access))),
+    );
     // SAFETY: an open list; `Global` has `D3D12_GLOBAL_BARRIER`'s layout
     // and `Texture` `D3D12_TEXTURE_BARRIER`'s, the barriers outlive the
     // call, and the textures they borrow are held by the caller.
@@ -4769,8 +4790,10 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         let has_twin_in = read.twins.iter().any(|t| t.0);
         if has_twin_out {
             flush_lazy(list);
-            for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
-                list.twin_out(&read.copies[*at], twin, *sub);
+            if !list.twins_together(false, &read.copies, &read.twins) {
+                for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
+                    list.twin_out(&read.copies[*at], twin, *sub);
+                }
             }
         }
         let after_full = if has_twin_out { false } else { after_full };
@@ -4829,7 +4852,19 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 }
                 #[cfg(feature = "diagnostics")]
                 crate::passes::by(stats::SITE_TITLE);
+                crate::lab::add(crate::lab::TITLE, 1);
                 if read.zeroed.is_empty() && read.copied.is_empty() {
+                    if crate::lab::skip() & 1 != 0 {
+                        let had = read.kept.len() + read.buffers.len();
+                        read.kept.retain(|g| !crate::lab::shading_only(g.sync, g.access));
+                        read.buffers.retain(|b| {
+                            !crate::lab::shading_only(
+                                [b.SyncBefore.0 as u32, b.SyncAfter.0 as u32],
+                                [b.AccessBefore.0 as u32, b.AccessAfter.0 as u32],
+                            )
+                        });
+                        crate::lab::add(crate::lab::SKIPPED, had - read.kept.len() - read.buffers.len());
+                    }
                     record_with_buffers(&list.list7, &read.kept, &read.buffers, &read.textures);
                 } else {
                     zero_textures(list, read);
@@ -4844,8 +4879,10 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 read.twins.iter().map(|t| t.0),
             )
         };
-        for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {
-            list.twin_in(&read.copies[*at], twin, *sub);
+        if has_twin_in && !list.twins_together(true, &read.copies, &read.twins) {
+            for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {
+                list.twin_in(&read.copies[*at], twin, *sub);
+            }
         }
         list.after_full_barrier.store(full, std::sync::atomic::Ordering::Relaxed);
         // (The list holds the textures from here: `HostList::stated_batch`.)
@@ -5962,6 +5999,10 @@ fn transition_runs<'a>(
 /// The title's wait for earlier work (pipeline sync 0x420) on `list`: a
 /// global barrier ALL / COMMON to ALL / COMMON.
 pub(crate) fn sync_wait(list: &HostList) {
+    crate::lab::add(crate::lab::SYNC, 1);
+    if crate::lab::skip() & 4 != 0 {
+        return;
+    }
     flush(list);
     list.noted_barrier();
     #[cfg(feature = "diagnostics")]
@@ -8522,7 +8563,7 @@ mod tests {
         let direct = draw.split_once("pub(crate) fn dispatch(&mut self").unwrap().1;
         let direct = &direct[..direct.find("order_compute_output(self, list, p);").unwrap()];
         assert!(direct.find("barriers::compute_run(list, 1)").unwrap() < direct.find(".Dispatch(").unwrap());
-        let ahead = &draw[..draw.find("crate::indirect::execute_split(list, signature, (&bounded, at)").unwrap()];
+        let ahead = &draw[..draw.find("crate::indirect::execute_split(list, signature, (bounded, at)").unwrap()];
         let close = &ahead[ahead.len() - 600..];
         assert!(close.contains("if kind == DISPATCH && parts.is_none() {\n            crate::barriers::compute_run(list, max);"));
         // One in parts: each part is a call of its own and is counted in the loop.

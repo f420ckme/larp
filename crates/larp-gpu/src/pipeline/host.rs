@@ -788,6 +788,8 @@ pub(crate) struct Stage {
     /// (`larp_shader::emit::HostShader::promoted_srvs`), each with its root
     /// parameter.
     pub(crate) promoted_srvs: Vec<PromotedBuffer>,
+    /// The tables' constant views it reads as root constant buffer views (`LARP_TABLE_CBVS`).
+    pub(crate) promoted_cbvs: Vec<PromotedConstants>,
     /// The program walks structures by the sites table
     /// (`larp_shader::emit::sites::listed`) and binds no host structure
     /// view: what `crate::rt::walks_bound` is told of at each bind.
@@ -803,6 +805,20 @@ pub(crate) struct Stage {
     pub(super) fallback: bool,
     /// What a bind reads of the stage's program ([`Plan`]).
     pub(crate) plan: Arc<Plan>,
+}
+
+/// A table's constant view a stage reads as a root constant buffer view
+/// ([`Stage::promoted_cbvs`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PromotedConstants {
+    /// The table's root parameter in the title's root signature.
+    pub(crate) slot: u8,
+    /// The view's entry in the table.
+    pub(crate) entry: u32,
+    /// The bytes of the view the program's reads end at; 0 where it reads at offsets it computes.
+    pub(crate) reach: u32,
+    /// Ours.
+    pub(crate) param: u32,
 }
 
 /// A table's buffer view a stage reads as a root shader resource view
@@ -1034,7 +1050,7 @@ impl Plan {
             // Lists also for a program that reads some of their words only
             // from its user data (`USER_TABLE_WORD`): building them is what
             // makes the views they name readable and what the words come from.
-            lists: host.root_srvs.contains(&SLOT_TABLES) || user_data.has_words(),
+            lists: host.root_srvs.contains(&SLOT_TABLES) || host.root_cbvs.contains(&SLOT_TABLES) || user_data.has_words(),
             user_data,
             memory: host.root_srvs.contains(&SLOT_MEMORY),
             structures: host.root_srvs.iter().any(|&s| sites::is_rtas_slot(s)),
@@ -1211,8 +1227,9 @@ pub(crate) struct HostPipeline {
     /// (`larp_shader::emit::rect_list_gs`): its rectangle draws go out
     /// as the title gives them, three vertices a rectangle.
     pub(crate) rects: bool,
-    /// Its shaders, for reports of slow submissions.
-    pub(crate) name: String,
+    /// Its shaders, for reports of slow submissions (shared with the lists
+    /// that bind it, `HostList::bound_pipeline`).
+    pub(crate) name: Arc<str>,
     /// Its depth, stencil, cull and blend state in short, for the frame
     /// listing (empty for compute).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
@@ -1228,6 +1245,7 @@ pub(crate) struct HostPipeline {
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
+    pub(crate) lab_family: std::sync::OnceLock<u64>,
     /// The same pipeline from its stages' plain translations ([`HostPipeline::plain`]);
     /// `None` inside: it could not be made.
     pub(crate) plain: OnceLock<Option<Box<HostPipeline>>>,
@@ -1572,6 +1590,7 @@ impl HostPipeline {
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
                 promoted_srvs: Vec::new(),
+                promoted_cbvs: Vec::new(),
                 walks_listed: !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
                     && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
                 heap_structures: !fallback && crate::shader_replace::heap_structures(&shader.hash),
@@ -1622,10 +1641,10 @@ impl HostPipeline {
                     let uav = kind == D3D12_ROOT_PARAMETER_TYPE_UAV;
                     if tabled(kind, slot) {
                         ranges.push(D3D12_DESCRIPTOR_RANGE1 {
-                            RangeType: if uav {
-                                D3D12_DESCRIPTOR_RANGE_TYPE_UAV
-                            } else {
-                                D3D12_DESCRIPTOR_RANGE_TYPE_SRV
+                            RangeType: match kind {
+                                D3D12_ROOT_PARAMETER_TYPE_UAV => D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+                                D3D12_ROOT_PARAMETER_TYPE_CBV => D3D12_DESCRIPTOR_RANGE_TYPE_CBV,
+                                _ => D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
                             },
                             NumDescriptors: 1,
                             BaseShaderRegister: u32::from(slot),
@@ -1673,6 +1692,26 @@ impl HostPipeline {
             // is volatile ([`root_descriptor_flags`]): a view may be of
             // bytes a dispatch writes while the address stays bound.
             for view in &t.promoted_srvs {
+                if view.register >= larp_shader::emit::PROMOTED_CBV_BASE {
+                    stage.promoted_cbvs.push(PromotedConstants {
+                        slot: view.slot,
+                        entry: view.entry,
+                        reach: if view.sized { 0 } else { view.reach },
+                        param: params.len() as u32,
+                    });
+                    params.push(D3D12_ROOT_PARAMETER1 {
+                        ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV,
+                        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                            Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                                ShaderRegister: u32::from(view.register),
+                                RegisterSpace: ROOT_CBV_SPACE,
+                                Flags: root_descriptor_flags(D3D12_ROOT_PARAMETER_TYPE_CBV, view.register),
+                            },
+                        },
+                        ShaderVisibility: visibility,
+                    });
+                    continue;
+                }
                 let Some(bound) = promoted_buffer(view, params.len() as u32) else {
                     tracing::warn!(?shaders, ?view, "host root signature: refused, a table buffer view it cannot bind as a root view");
                     return Err(BuildOutcome::Refused);
@@ -1748,7 +1787,7 @@ impl HostPipeline {
         // views bound as root views (a pixel stage's beside a first stage
         // with much user data) is made again from the stages' plain
         // translations (`make_on`); any other goes to the host as it is.
-        if let Some(dwords) = past_with_root_views(&params, bound.iter().any(|s| !s.promoted_srvs.is_empty())) {
+        if let Some(dwords) = past_with_root_views(&params, bound.iter().any(|s| !s.promoted_srvs.is_empty() || !s.promoted_cbvs.is_empty())) {
             tracing::warn!(?shaders, dwords, "host root signature: refused, its parameters pass 64 dwords");
             return Err(BuildOutcome::Refused);
         }
@@ -1815,7 +1854,7 @@ impl HostPipeline {
                 root,
                 first_stage_facts: bound.first().map(crate::indirect::FirstStageFacts::new),
                 stages: bound,
-                name: format!("{shaders:?}"),
+                name: format!("{shaders:?}").into(),
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
@@ -1824,6 +1863,7 @@ impl HostPipeline {
                 sample_mask: u32::MAX,
                 quad_stage: false,
                 card_name: std::sync::OnceLock::new(),
+                lab_family: std::sync::OnceLock::new(),
                 plain: OnceLock::new(),
             });
         }
@@ -1895,7 +1935,7 @@ impl HostPipeline {
                 root,
                 first_stage_facts: bound.first().map(crate::indirect::FirstStageFacts::new),
                 stages: bound,
-                name: format!("{shaders:?}"),
+                name: format!("{shaders:?}").into(),
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
@@ -1904,6 +1944,7 @@ impl HostPipeline {
                 sample_mask: g.sample_mask,
                 quad_stage: has_quad_stage,
                 card_name: std::sync::OnceLock::new(),
+                lab_family: std::sync::OnceLock::new(),
                 plain: OnceLock::new(),
             });
         }
@@ -2061,7 +2102,7 @@ impl HostPipeline {
             root,
             first_stage_facts: bound.first().map(crate::indirect::FirstStageFacts::new),
             stages: bound,
-            name: format!("{shaders:?}"),
+            name: format!("{shaders:?}").into(),
             slots: g.slots(),
             inputs: g.elements(),
             rects: rect_gs.is_some(),
@@ -2069,6 +2110,7 @@ impl HostPipeline {
             sample_mask: g.sample_mask,
             quad_stage: has_quad_stage,
             card_name: std::sync::OnceLock::new(),
+            lab_family: std::sync::OnceLock::new(),
             plain: OnceLock::new(),
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
@@ -2468,7 +2510,8 @@ fn tabled(kind: D3D12_ROOT_PARAMETER_TYPE, slot: u8) -> bool {
             || slot == larp_shader::emit::sites::SLOT_RT_COUNTS
             || crate::rt::is_positions_slot(slot))
     } else {
-        kind == D3D12_ROOT_PARAMETER_TYPE_SRV && slot == larp_shader::emit::SLOT_TABLES
+        // (As rows of a constant buffer, `larp_shader::emit::list_cbv`, the lists' window is one too.)
+        slot == larp_shader::emit::SLOT_TABLES
     }
 }
 

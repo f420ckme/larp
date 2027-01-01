@@ -934,6 +934,11 @@ pub(crate) fn look_later() {
     let_go(ready);
 }
 
+/// Whether the draw state of `serial` is live (`crate::lab::shift_changes`).
+pub(crate) fn lives(serial: u64) -> bool {
+    ORDER.lock().unwrap_or_else(|e| e.into_inner()).live.contains(&serial)
+}
+
 /// The list whose places these are is about to be submitted: whether it may
 /// run as it was recorded. If not, one of its places was given up, and what it
 /// names may be freed. From here on none of them is given up.

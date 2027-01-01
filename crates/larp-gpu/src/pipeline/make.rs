@@ -2928,6 +2928,36 @@ pub(super) fn passed_over() -> Vec<(super::refill::Key, Arc<Pending>)> {
         .collect()
 }
 
+/// `LARP_USED_PIPELINES_ONLY=1`: only the pipelines draws and dispatches of
+/// earlier runs asked for are made ahead, at the menu and at the world's load;
+/// any other is made at its first use, as one no list names. After a change
+/// that translates every shader anew, the hold is then as long as what was
+/// played takes, not as the whole list does. Off by default: a place not seen
+/// before compiles in play. Without a history nothing is left out.
+fn left_to_first_use(key: &str) -> bool {
+    static USED: OnceLock<Option<HashSet<String>>> = OnceLock::new();
+    USED.get_or_init(|| {
+        if !larp_core::switch::exact_on("LARP_USED_PIPELINES_ONLY", "1") {
+            return None;
+        }
+        let mut used = super::created::drawn();
+        used.extend(super::created::dispatched());
+        used.extend(super::created::quads());
+        tracing::info!(
+            used = used.len(),
+            "pipelines (LARP_USED_PIPELINES_ONLY): only those earlier runs drew or dispatched are made ahead"
+        );
+        Some(used)
+    })
+    .as_ref()
+    .is_some_and(|used| unused_before(used, key))
+}
+
+/// Whether the history leaves `key` to its first use: never when it is empty.
+fn unused_before(used: &HashSet<String>, key: &str) -> bool {
+    !used.is_empty() && !used.contains(key)
+}
+
 /// Hands `p` to the workers unless it is queued or made, or one of its
 /// shaders is skipped (`LARP_SKIP_PIPELINES`).
 fn queue(p: &Arc<Pending>, world_load: bool) {
@@ -2938,6 +2968,11 @@ fn queue(p: &Arc<Pending>, world_load: bool) {
 
 fn queueable(p: &Pending, world_load: bool) -> bool {
     if p.shaders.is_empty() || super::skipped_shader(&p.shaders).is_some() {
+        return false;
+    }
+    // `LARP_USED_PIPELINES_ONLY`: the rest is made at its first draw ([`ready`]).
+    // A quad mask variant is only queued for a base a draw asked it of.
+    if p.base.is_none() && left_to_first_use(&p.key) {
         return false;
     }
     if world_load {
@@ -12078,6 +12113,16 @@ mod leave_out_tests {
             "43fc2af1f70920f1",
         ]);
         assert!(invalid.is_empty());
+    }
+
+    #[test]
+    fn only_a_history_leaves_pipelines_to_their_first_use() {
+        use crate::pipeline::make::unused_before;
+        use std::collections::HashSet;
+        let used: HashSet<String> = ["a".to_owned()].into();
+        assert!(!unused_before(&used, "a"));
+        assert!(unused_before(&used, "b"));
+        assert!(!unused_before(&HashSet::new(), "b"));
     }
 
     #[test]

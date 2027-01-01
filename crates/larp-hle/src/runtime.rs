@@ -298,7 +298,7 @@ fn achievements_file_of(title: Option<&Title>) -> Option<PathBuf> {
 /// The achievement progress file, without cloning unrelated title metadata.
 pub fn achievements_file() -> Option<PathBuf> {
     let title = TITLE.lock().unwrap_or_else(|e| e.into_inner());
-    achievements_file_of(title.as_ref())
+    achievements_file_of(title.as_ref()).map(|path| crate::shopsave::live(&path))
 }
 
 /// The running title; the default (id 0, no storage) until set.

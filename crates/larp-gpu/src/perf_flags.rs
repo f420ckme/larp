@@ -75,6 +75,45 @@ fn upload_singleflight_value(value: Option<&std::ffi::OsStr>) -> bool {
     larp_core::switch::asked_in("LARP_UPLOAD_SINGLEFLIGHT", value).unwrap_or(false)
 }
 
+/// Whether copies of textures the title's CPU reads go by way of the card's
+/// memory and the COPY queue (`crate::copyback::behind`; opt-in, default off).
+/// Takes the lane `LARP_ASYNC_READBACK_COPY` makes.
+#[inline]
+pub(crate) fn async_texture_readback() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_ASYNC_TEXTURE_READBACK");
+        tracing::info!(on, "perf: textures the CPU reads cross the bus on the COPY queue (LARP_ASYNC_TEXTURE_READBACK)");
+        on
+    })
+}
+
+/// Whether the copies between depth textures and their colour twins that one
+/// title call asks for go in one pair of barriers
+/// (`crate::host::HostList::twins_together`; opt-in, default off).
+#[inline]
+pub(crate) fn twin_batch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_TWIN_BATCH");
+        tracing::info!(on, "perf: twin copies of one title call in one pair of barriers (LARP_TWIN_BATCH)");
+        on
+    })
+}
+
+/// Whether the stabiliser writes its picture into the sharpening's texture,
+/// which saves both passes their copy of the whole picture
+/// (`crate::stabilise`, `crate::sharpen`; opt-in, default off).
+#[inline]
+pub(crate) fn post_chain() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_POST_CHAIN");
+        tracing::info!(on, "perf: DLSS's picture is stabilised straight into the sharpening's texture (LARP_POST_CHAIN)");
+        on
+    })
+}
+
 #[inline]
 pub(crate) fn opt_view_mirror() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

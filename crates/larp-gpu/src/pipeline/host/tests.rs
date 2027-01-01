@@ -682,6 +682,7 @@ fn a_mesh_pair_takes_its_triangle_codes_only_when_both_fit_the_own_translations(
         let mut t = translated(dense(kind, 4));
         t.replaced = replaced;
         super::Stage {
+promoted_cbvs: Default::default(),
             plan: t.binding_plan(),
             shader: super::super::Shader::for_test("mesh pair", "triangles", t, None),
             user_data: None,
@@ -773,6 +774,7 @@ fn stride_pruned_heap_buffers_keep_copy_dependencies() {
         let plan = t.binding_plan();
         assert!(!plan.needs_strides);
         let stage = super::Stage {
+promoted_cbvs: Default::default(),
             shader: super::super::Shader::for_test("compute", "heap-hazards", t, None),
             user_data: None,
             root_cbvs: Vec::new(),
@@ -943,6 +945,7 @@ fn live_pipeline_variants_share_their_translation_plan_without_pinning_it() {
             shader.translated().expect("fixture normal translation")
         };
         super::Stage {
+promoted_cbvs: Default::default(),
             shader: Arc::clone(&shader),
             user_data: None,
             root_cbvs: Vec::new(),

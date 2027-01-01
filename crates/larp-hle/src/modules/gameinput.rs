@@ -35,6 +35,7 @@ pub(crate) mod actions;
 mod gamehints;
 mod connection;
 mod drop_pause;
+mod fresh;
 mod haptics;
 mod taps;
 mod pool;
@@ -1522,6 +1523,8 @@ struct State {
     drop_pause: drop_pause::DropPause,
     takeover: takeover::Takeover,
     taps: [taps::Taps; FALLBACK + 1],
+    /// Of the host pad on each device.
+    pad_taps: [taps::PadTaps; FALLBACK + 1],
     puzzle: mouse::PuzzleStick,
     fishing_reel: FishingReel,
     game_hints: gamehints::GameHints,
@@ -1546,6 +1549,7 @@ pub struct Hub {
     /// taken under `state`'s.
     rumble: [Mutex<Option<Motors>>; PADS],
     state: Mutex<State>,
+    fresh: fresh::Fresh,
     /// A device callback returned.
     returned: Condvar,
 }
@@ -1583,6 +1587,7 @@ impl Hub {
                 drop_pause: Default::default(),
                 takeover: Default::default(),
                 taps: Default::default(),
+                pad_taps: Default::default(),
                 puzzle: Default::default(),
                 fishing_reel: Default::default(),
                 game_hints: Default::default(),
@@ -1591,6 +1596,7 @@ impl Hub {
                 pending: Vec::new(),
                 running: Vec::new(),
             }),
+            fresh: fresh::Fresh::from_env(),
             returned: Condvar::new(),
         }));
         // SAFETY: just allocated and never freed; nothing else sees it yet.
@@ -1612,8 +1618,9 @@ impl Hub {
         std::thread::spawn(move || {
             larp_tracy::thread_name("gameinput: poll");
             super::placement::title_thread();
+            hub.fresh.poll_thread();
             loop {
-                std::thread::sleep(POLL);
+                hub.fresh.rest();
                 hub.poll();
             }
         });
@@ -1644,6 +1651,7 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
+        let begun = now();
         stats::poll_begins();
         let (pads, pad_inputs, keys) = {
             let asked = Instant::now();
@@ -1682,6 +1690,7 @@ impl Hub {
             events
         };
         stats::polled();
+        self.fresh.polled(begun);
         self.deliver(events);
     }
 
@@ -1903,6 +1912,7 @@ impl State {
         let capture = mapped && mouse::mouse_captured();
         let puzzle_active = capture && direct && (actions::puzzle_mode() != mouse::PuzzleMode::None || actions::pool_placing() || actions::fishing_active());
         let gym_active = capture && direct && actions::gym_active(now);
+        let keep_presses = !blocked && taps::pads_on();
         // Route all connected host pads through one stable logical device so
         // the single-player title responds to whichever pad the player uses
         // without disconnecting when another pad comes or goes.
@@ -1915,6 +1925,9 @@ impl State {
             // start screen) never heard the keyboard.
             let mut keys = self.taps[slot].poll(typed, capture && pad.is_some(), now);
             if gym_active && pad.is_some() { self.taps[slot].preserve_analog_triggers(typed, &mut keys); }
+            let held = &mut self.pad_taps[slot];
+            if pad.is_none() { *held = Default::default(); }
+            let pad = pad.map(|p| held.poll(p, keep_presses, now));
             let pad = pad.map(|p| {
                 let mut result = with_puzzle_keys(p, &keys, puzzle_active);
                 if gym_active {
@@ -1991,6 +2004,7 @@ mod connection_tests {
             drop_pause: Default::default(),
             takeover: Default::default(),
             taps: Default::default(),
+            pad_taps: Default::default(),
             puzzle: Default::default(),
             fishing_reel: Default::default(),
             game_hints: Default::default(),
@@ -2326,6 +2340,7 @@ extern "system" fn current_reading(
 ) -> HRESULT {
     let hub = hub(this);
     stats::call(stats::Call::Current, hub.index(device));
+    hub.fresh.before_read();
     let mut state = hub.state();
     let newest = |i: usize| {
         state.slots[i]
@@ -2357,7 +2372,10 @@ extern "system" fn current_reading(
         _ => None,
     });
     let result = hand(out, found);
-    if result == S_OK && let Some((slot, pad)) = seen { state.taps[slot].read(pad); }
+    if result == S_OK && let Some((slot, pad)) = seen {
+        state.taps[slot].read(pad);
+        state.pad_taps[slot].read(pad);
+    }
     result
 }
 

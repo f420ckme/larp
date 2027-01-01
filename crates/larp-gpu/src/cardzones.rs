@@ -128,6 +128,64 @@ pub(crate) fn times() -> bool {
     *ON.get_or_init(|| larp_core::switch::on("LARP_CARD_TIMES"))
 }
 
+/// Lab: with the sums, a timestamp only where a barrier was recorded since the last one
+/// (`LARP_CARD_STEPS=1`), so that the measure orders nothing the title did not order.
+pub(crate) fn steps() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| times() && std::env::var("LARP_CARD_STEPS").is_ok_and(|v| v.trim() == "1"))
+}
+/// Lab: a draw or a dispatch recorded into `list`, counted for its step.
+#[inline(always)]
+pub(crate) fn worked(list: &HostList) {
+    if steps() {
+        list.zones.works.fetch_add(1, Ordering::Relaxed);
+    }
+}
+/// Lab: every stretch the card ran, in its clock, for `LARP_CARD_TRAIL=<file>`: written once `<file>.go` is there, over
+/// 150 frames, one line `queue<TAB>start<TAB>end<TAB>works<TAB>name` each.
+type Stretch = (u8, u64, u64, u32, Cow<'static, str>, Option<[u64; DID]>);
+static TRAIL: Mutex<Vec<Stretch>> = Mutex::new(Vec::new());
+/// Frames left to write (0: none).
+static TRAIL_LEFT: AtomicU64 = AtomicU64::new(0);
+fn trail_file() -> Option<&'static str> {
+    static FILE: OnceLock<Option<String>> = OnceLock::new();
+    FILE.get_or_init(|| std::env::var("LARP_CARD_TRAIL").ok()).as_deref()
+}
+fn trail_frame() {
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    static WAIT: AtomicU64 = AtomicU64::new(0);
+    let Some(file) = trail_file() else { return };
+    let left = TRAIL_LEFT.load(Ordering::Relaxed);
+    if left > 0 {
+        TRAIL_LEFT.store(left - 1, Ordering::Relaxed);
+        if left == 1 {
+            use std::fmt::Write;
+            let all = std::mem::take(&mut *TRAIL.lock().unwrap_or_else(|e| e.into_inner()));
+            let mut text = String::new();
+            for (queue, start, end, works, name, did) in all {
+                let _ = write!(text, "{queue}\t{start}\t{end}\t{works}\t{name}");
+                for n in did.iter().flatten() {
+                    let _ = write!(text, "\t{n}");
+                }
+                text.push('\n');
+            }
+            let _ = std::fs::write(file, text);
+            crate::lab::set_mode(0);
+        }
+    } else if WAIT.load(Ordering::Relaxed) > 0 {
+        // The variant's frames on their way to the card go first.
+        if WAIT.fetch_sub(1, Ordering::Relaxed) == 1 {
+            TRAIL_LEFT.store(150, Ordering::Relaxed);
+        }
+    } else if SEEN.fetch_add(1, Ordering::Relaxed) % 32 == 0
+        && let Ok(bits) = std::fs::read_to_string(format!("{file}.go"))
+        && std::fs::remove_file(format!("{file}.go")).is_ok()
+    {
+        crate::lab::set_mode(bits.trim().parse().unwrap_or(0));
+        WAIT.store(40, Ordering::Relaxed);
+    }
+}
+
 /// Whether lists take timestamps at all in this run.
 #[inline(always)]
 pub fn on() -> bool {
@@ -143,7 +201,7 @@ pub(crate) fn draws_by_pipeline() -> bool {
 /// Marks a list keeps: one timestamp each and one at the close. By
 /// pipeline a list marks far more often than for the profiler's zones.
 fn limit() -> usize {
-    if times() { 4095 } else { 255 }
+    if steps() { 1000 } else if times() { 4095 } else { 255 }
 }
 
 /// Marks not taken since the last report because their list was full.
@@ -160,6 +218,7 @@ static FRAMES: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn frame() {
     if times() {
         FRAMES.fetch_add(1, Ordering::Relaxed);
+        trail_frame();
     }
 }
 
@@ -187,12 +246,57 @@ struct Stamps {
     at: *const u64,
     /// The heap's timestamps: the bytes of half of `back`, over 8.
     count: u32,
+    /// Lab ([`steps`]): what the pipeline did in each stretch, and where it is read (mapped).
+    did: Option<(ID3D12QueryHeap, ID3D12Resource, *const [u64; DID])>,
+}
+
+/// The words of `D3D12_QUERY_DATA_PIPELINE_STATISTICS1`.
+const DID: usize = 14;
+
+/// A heap of `count` pipeline statistics and its mapped read-back buffer.
+fn did(count: u32) -> Option<(ID3D12QueryHeap, ID3D12Resource, *const [u64; DID])> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    if !steps() || std::env::var_os("LARP_CARD_DID").is_none() {
+        return None;
+    }
+    let device = &crate::host::host()?.device;
+    let (mut heap, mut back): (Option<ID3D12QueryHeap>, Option<ID3D12Resource>) = (None, None);
+    let mut at = std::ptr::null_mut();
+    // SAFETY: plain object creation; a read-back buffer may stay mapped.
+    unsafe {
+        device
+            .CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS1, Count: count, NodeMask: 0 }, &mut heap)
+            .ok()?;
+        device
+            .CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: u64::from(count) * 8 * DID as u64,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    ..Default::default()
+                },
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                None,
+                &mut back,
+            )
+            .ok()?;
+        back.as_ref()?.Map(0, None, Some(&mut at)).ok()?;
+    }
+    Some((heap?, back?, at.cast()))
 }
 
 /// A place in a list where its work became another kind.
 struct Mark {
     scope: Option<&'static str>,
     name: Cow<'static, str>,
+    /// Draws and dispatches recorded under it ([`steps`]).
+    works: u32,
 }
 
 #[derive(Default)]
@@ -219,6 +323,8 @@ unsafe impl Send for Marks {}
 pub(crate) struct OnList {
     /// What the last mark was for (0: none since the reset).
     key: AtomicU64,
+    /// Draws and dispatches since the last mark ([`steps`]).
+    works: std::sync::atomic::AtomicU32,
     marks: Mutex<Marks>,
 }
 
@@ -335,7 +441,7 @@ fn stamps(count: u32) -> Option<Stamps> {
         }
     }
     crate::hostmem::committed(crate::hostmem::Pool::Diagnostics, &readback, back.as_ref()?);
-    Some(Stamps { heap: heap?, back: back?, at: at.cast(), count })
+    Some(Stamps { heap: heap?, back: back?, at: at.cast(), count, did: if count > 8 { did(count) } else { None } })
 }
 
 /// Before work of kind `what` (not 0) is recorded into `list`: a mark
@@ -347,6 +453,8 @@ pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'stati
         return;
     }
     let scope = SCOPE.get();
+    // The step's number stands for the program: a barrier begins another.
+    let what = if steps() { crate::lab::barriers() } else { what };
     let key = (what ^ scope.map_or(0, |s| (s.as_ptr() as u64).rotate_left(32))) | 1;
     if list.zones.key.load(Ordering::Relaxed) != key {
         marked(&list.list, &list.zones, key, scope, name());
@@ -356,6 +464,10 @@ pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'stati
 /// [`mark`] for work of the layer's own, by its name.
 #[inline(always)]
 pub(crate) fn own(list: &HostList, name: &'static str) {
+    if steps() {
+        marked(&list.list, &list.zones, name.as_ptr() as u64 | 1, SCOPE.get(), Cow::Borrowed(name));
+        return;
+    }
     mark(list, name.as_ptr() as u64, || Cow::Borrowed(name));
 }
 
@@ -373,6 +485,12 @@ fn marked(
         m.on = times() || larp_tracy::connected();
         if m.on && m.stamps.is_none() {
             m.stamps = stamps(limit() as u32 + 2);
+            // SAFETY: an open list. (A compute list takes no pipeline statistics.)
+            if unsafe { list.GetType() } != windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_DIRECT
+                && let Some(stamps) = &mut m.stamps
+            {
+                stamps.did = None;
+            }
             m.on = m.stamps.is_some();
         }
     }
@@ -386,9 +504,22 @@ fn marked(
     let at = m.marks.len() as u32;
     if let Some(stamps) = &m.stamps {
         // SAFETY: an open list and its own heap.
-        unsafe { list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
+        unsafe {
+            if let Some((heap, ..)) = &stamps.did {
+                use windows::Win32::Graphics::Direct3D12::D3D12_QUERY_TYPE_PIPELINE_STATISTICS1;
+                if at > 0 {
+                    list.EndQuery(heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS1, at - 1);
+                }
+                list.BeginQuery(heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS1, at);
+            }
+            list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, at);
+        }
     }
-    m.marks.push(Mark { scope, name });
+    let works = zones.works.swap(0, Ordering::Relaxed);
+    if let Some(last) = m.marks.last_mut() {
+        last.works = works;
+    }
+    m.marks.push(Mark { scope, name, works: 0 });
 }
 
 /// At the close of `list`, behind everything recorded into it: the last
@@ -403,6 +534,10 @@ pub(crate) fn close(list: &HostList) {
 /// [`close`] of `list`, whose marks are `zones`.
 fn close_on(list: &ID3D12GraphicsCommandList, zones: &OnList) {
     let mut m = zones.marks();
+    let works = zones.works.swap(0, Ordering::Relaxed);
+    if let Some(last) = m.marks.last_mut() {
+        last.works = works;
+    }
     let count = m.marks.len() as u32;
     if !m.on || count == 0 {
         return;
@@ -416,6 +551,11 @@ fn close_on(list: &ID3D12GraphicsCommandList, zones: &OnList) {
     let probed = times() && PROBES.fetch_add(1, Ordering::Relaxed) % PROBE_EVERY == 0;
     // SAFETY: an open list, its own heap and read-back buffer.
     unsafe {
+        if let Some((heap, back, _)) = &stamps.did {
+            use windows::Win32::Graphics::Direct3D12::D3D12_QUERY_TYPE_PIPELINE_STATISTICS1;
+            list.EndQuery(heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS1, count - 1);
+            list.ResolveQueryData(heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS1, 0, count, back, 0);
+        }
         list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, count);
         if probed {
             let half = u64::from(stamps.count) * 8;
@@ -754,6 +894,9 @@ pub(crate) const WAIT_FETCH: u8 = 4;
 /// generation still reading what a present gave it.
 pub(crate) const WAIT_PRESENT: u8 = 8;
 
+/// Kinds of work, and programs of draws, a report lists: enough to add up nearly all of a frame.
+const LISTED: usize = 500;
+
 /// How many sets of `WAIT_` bits the report tells apart: every combination
 /// of the kinds above, so none is folded into another or into "no wait".
 const WAIT_KINDS: usize = 16;
@@ -1031,6 +1174,14 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) -> Option<u64> {
     // The list's work ends at its close's timestamp.
     let closed_at = t[m.closed - 1];
     if times() {
+        if TRAIL_LEFT.load(Ordering::Relaxed) > 0 {
+            let mut trail = TRAIL.lock().unwrap_or_else(|e| e.into_inner());
+            trail.extend(m.marks.iter().enumerate().map(|(k, mark)| {
+                // SAFETY: the mapped buffer the list's run resolved a value for each mark into.
+                let did = stamps.did.as_ref().map(|(.., at)| unsafe { *at.add(k) });
+                (queue as u8, t[k], t[k + 1], mark.works, mark.name.clone(), did)
+            }));
+        }
         sum(queue, &m.marks, t);
         // The list's end: its close, or behind the read-back a close that
         // measured it took first, so that the time to the next list holds
@@ -1410,10 +1561,10 @@ pub(crate) fn report() {
     }
     all.sort_by(|a, b| b.0.total_cmp(&a.0));
     let heaviest: Vec<String> =
-        all.iter().take(40).map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})")).collect();
+        all.iter().take(LISTED).map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})")).collect();
     let mut last_stage: Vec<(String, f64)> = last_stage.into_iter().collect();
     last_stage.sort_by(|a, b| b.1.total_cmp(&a.1));
-    let draws: Vec<String> = last_stage.iter().take(30).map(|(name, ms)| format!("{name} {ms:.3}")).collect();
+    let draws: Vec<String> = last_stage.iter().take(LISTED).map(|(name, ms)| format!("{name} {ms:.3}")).collect();
     tracing::info!(
         "the card's time by what ran (LARP_CARD_TIMES), per frame over {frames:.0} frames: graphics queue {:.2} ms in {} kinds, compute \
          queue {:.2} ms in {} kinds, {:.1} marks not taken (list full), {} spare layers dropped by the retention cap since the last report; the heaviest as ms a frame (stretches a \
@@ -1711,11 +1862,11 @@ mod phase_tests {
         const P21: &str = "phase 21: paraboloid shadows";
         const P35: &str = "phase 35: gbuffer";
         let marks = vec![
-            Mark { scope: Some(P21), name: Cow::Borrowed("draws: vs a + ps b") },
-            Mark { scope: Some(P21), name: Cow::Borrowed("draws: vs c + ps d") },
-            Mark { scope: None, name: Cow::Borrowed("barriers") },
-            Mark { scope: Some(P35), name: Cow::Borrowed("draws: vs e + ps f") },
-            Mark { scope: Some(P21), name: Cow::Borrowed("draws: vs a + ps b") },
+            Mark { scope: Some(P21), name: Cow::Borrowed("draws: vs a + ps b"), works: 0 },
+            Mark { scope: Some(P21), name: Cow::Borrowed("draws: vs c + ps d"), works: 0 },
+            Mark { scope: None, name: Cow::Borrowed("barriers"), works: 0 },
+            Mark { scope: Some(P35), name: Cow::Borrowed("draws: vs e + ps f"), works: 0 },
+            Mark { scope: Some(P21), name: Cow::Borrowed("draws: vs a + ps b"), works: 0 },
         ];
         let t = [100u64, 140, 210, 230, 530, 590];
         let mut sums = HashMap::new();
@@ -1746,8 +1897,8 @@ mod phase_tests {
         assert_ne!(a.as_ptr(), b.as_ptr(), "the test needs distinct allocations");
 
         let marks = vec![
-            Mark { scope: Some(a), name: Cow::Borrowed("draws: vs a + ps b") },
-            Mark { scope: Some(b), name: Cow::Borrowed("draws: vs c + ps d") },
+            Mark { scope: Some(a), name: Cow::Borrowed("draws: vs a + ps b"), works: 0 },
+            Mark { scope: Some(b), name: Cow::Borrowed("draws: vs c + ps d"), works: 0 },
         ];
         let t = [100u64, 140, 210];
         let mut sums = HashMap::new();
@@ -1776,10 +1927,10 @@ mod phase_tests {
         let writer_step = Arc::clone(&step);
         let writer = std::thread::spawn(move || {
             let marks = [
-                Mark { scope: Some(P21), name: Cow::Borrowed("draws: vs a + ps b") },
-                Mark { scope: Some(P21), name: Cow::Borrowed("draws: vs c + ps d") },
-                Mark { scope: None, name: Cow::Borrowed("barriers") },
-                Mark { scope: Some(P35), name: Cow::Borrowed("draws: vs e + ps f") },
+                Mark { scope: Some(P21), name: Cow::Borrowed("draws: vs a + ps b"), works: 0 },
+                Mark { scope: Some(P21), name: Cow::Borrowed("draws: vs c + ps d"), works: 0 },
+                Mark { scope: None, name: Cow::Borrowed("barriers"), works: 0 },
+                Mark { scope: Some(P35), name: Cow::Borrowed("draws: vs e + ps f"), works: 0 },
             ];
             let t = [100u64, 140, 210, 230, 530];
             for i in 0..ITERS {

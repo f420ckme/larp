@@ -2,6 +2,8 @@
 //! privilege. Served as the user provider's objects from `QueryApiImpl`;
 //! adding a user completes through `xasync` like any other async call. No
 //! input device is associated with the user (there are none, `gameinput`).
+//! Its name, and what a call that may show the account picker does, are
+//! [`crate::profiles`]'s.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::borrow::Cow;
@@ -57,7 +59,6 @@ pub const USER_NOT_FOUND: HRESULT = 0x8924_5104_u32 as i32;
 
 pub const XUID: u64 = 0x0009_0000_0000_0001;
 pub const LOCAL_ID: u64 = 1;
-const GAMERTAG: &str = "Player";
 
 /// The only user; a handle is its address, duplicating and closing are free.
 pub struct User;
@@ -116,9 +117,26 @@ extern "system" fn add_provider(op: u32, data: *const ProviderData) -> HRESULT {
 /// Tells our add calls apart from other async calls on the same block.
 static ADD: u8 = 0;
 
-/// Any options add the one user, silently.
+/// Whether a call with these `XUserAddOptions` asks for the account picker: neither "the default
+/// user, silently" (1) nor "the default user, with UI if need be" (4), as there always is one.
+fn asks_who(options: u32) -> bool {
+    options & (1 | 4) == 0
+}
+
+/// Any options add the one user, silently; but where the title asks for the account picker and the
+/// launcher gave one, that is shown first ([`crate::profiles::choose`]).
 extern "system" fn add_async(_: This, options: u32, block: *mut AsyncBlock) -> HRESULT {
     tracing::debug!(options, "XUserAddAsync: the offline local user");
+    if asks_who(options)
+        && let Some(picker) = crate::profiles::picker()
+    {
+        tracing::info!(options, "XUserAddAsync: the title asks for the account picker");
+        let work = move || {
+            crate::profiles::choose(&picker);
+            Ok((user() as usize).to_ne_bytes().to_vec())
+        };
+        return xasync::pending_with(block, (&raw const ADD).cast(), work, || {});
+    }
     xasync::XAsyncBegin(
         block,
         std::ptr::null_mut(),
@@ -169,7 +187,7 @@ extern "system" fn get_gamertag(
     const MODERN_SUFFIX: u32 = 2;
     let text = match component {
         MODERN_SUFFIX => "",
-        _ => GAMERTAG,
+        _ => crate::profiles::name(),
     };
     put_string(text, size, buffer, used)
 }
@@ -352,3 +370,12 @@ static DEVICE_VTABLE: Methods<6> = Methods([
     register as *const (),        // 0x20 device association changed
     unregister as *const (),      // 0x28
 ]);
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn only_a_call_without_the_default_user_asks_who_plays() {
+        assert!(super::asks_who(0) && super::asks_who(2));
+        assert!(!super::asks_who(1) && !super::asks_who(3) && !super::asks_who(4));
+    }
+}

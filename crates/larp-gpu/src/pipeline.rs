@@ -132,6 +132,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
             .or_insert_with(|| {
                 KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                crate::lab::name(stage, &full.to_hex()[..16], bytes);
                 Arc::new(Shader {
                     stage,
                     hash: full.to_hex()[..16].to_owned(),
@@ -2298,6 +2299,7 @@ fn test_ready_pipeline_of(
     };
     let shader = Shader::for_test(stage_name, hash, translated, None);
     let stage = host::Stage {
+promoted_cbvs: Default::default(),
         shader: Arc::clone(&shader),
         user_data: (user_dwords > 0).then_some((0, user_dwords)),
         root_cbvs: Vec::new(),
@@ -2322,12 +2324,13 @@ fn test_ready_pipeline_of(
         slots: 0,
         inputs: Vec::new(),
         rects: false,
-        name: hash.to_owned(),
+        name: hash.into(),
         state: String::new(),
         samples: 1,
         sample_mask: u32::MAX,
         quad_stage: false,
         card_name: OnceLock::new(),
+        lab_family: OnceLock::new(),
         plain: OnceLock::new(),
     };
     let shaders = vec![shader];
@@ -2372,6 +2375,7 @@ pub(crate) fn test_stage_with_root_uavs(hash: &str, root_uavs: Vec<(u8, u32)>, s
     };
     let plan = Arc::new(host::Plan::of(&translated));
     host::Stage {
+promoted_cbvs: Default::default(),
         shader: Shader::for_test("compute", hash, translated, None),
         user_data: None,
         root_cbvs: Vec::new(),

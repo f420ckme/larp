@@ -636,6 +636,11 @@ pub fn run_orderly_shutdown_hooks() {
     }
 }
 
+/// Ends the title as its window's close button does, on whatever thread calls.
+pub(crate) fn leave() {
+    end();
+}
+
 fn end() {
     // The next start must not see cleanup this process owes it (the crash
     // marker, for one): TerminateProcess skips everything after `run`

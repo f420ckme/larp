@@ -162,7 +162,7 @@ impl Module {
 
     /// A read may pass an LDS write, but never a barrier, discard, UAV
     /// write, unknown effect, or a store to an unrecognized address space.
-    fn cuts_segment(&self, id: u32, effects: &[Effect]) -> bool {
+    pub(super) fn cuts_segment(&self, id: u32, effects: &[Effect]) -> bool {
         match self.insts[id as usize].op {
             Op::Store(p, _) | Op::AtomicRmw(_, p, _) | Op::CmpXchg(p, _, _) => !self.is_tgsm(p),
             Op::Call(f, _) => effects[f as usize] == Effect::Writes,
@@ -222,6 +222,26 @@ impl Module {
         if table(v, SLOT_SHIFTS) {
             return true;
         }
+        // With `LARP_PACKED_SHIFTS` (`Lower::listed_shift_bounded`): the units of a word whose top bit is
+        // set, else 0, and the steps bits 28 and 29 of either word give.
+        if let Some(&Op::Bin(Bin::Or, units, steps)) = inst(v)
+            && let Some(&Op::Select(cond, bytes, none)) = inst(units)
+            && let Some(&Op::Cmp(pred::SLT, entry, zero)) = inst(cond)
+            && let Some(&Op::Bin(Bin::Shl, word, four)) = inst(bytes)
+            && let Some(&Op::Bin(Bin::And, high, mask)) = inst(steps)
+            && let Some(&Op::Bin(Bin::LShr, source, count)) = inst(high)
+        {
+            let bits = crate::emit::shader::BYTES_PLACE;
+            let shift = bits.trailing_zeros() - 2;
+            return entry == word
+                && entry == source
+                && (table(entry, SLOT_TABLES) || self.user_word(entry, &self.table_words, ff))
+                && self.int_k(zero) == Some((32, 0))
+                && self.int_k(none) == Some((32, 0))
+                && self.int_k(four) == Some((32, 4))
+                && self.int_k(count) == Some((32, u64::from(shift)))
+                && matches!(self.int_k(mask), Some((32, 8 | 12)));
+        }
         let Some(&Op::Select(cond, bytes, bias)) = inst(v) else { return false };
         let Some(&Op::Cmp(pred::SLT, entry, zero)) = inst(cond) else { return false };
         let Some(&Op::Bin(Bin::Or, units, place)) = inst(bytes) else { return false };
@@ -238,6 +258,11 @@ impl Module {
     }
 
     fn user_data_word(&self, x: V, ff: &FixedFuncs) -> bool {
+        self.user_word(x, &self.table_offsets, ff)
+    }
+
+    /// Whether `x` is one of the user-data dwords `words`, read at a row the code names.
+    fn user_word(&self, x: V, words: &[u32], ff: &FixedFuncs) -> bool {
         let V::Inst(i) = x else { return false };
         let Op::Extract(V::Inst(load), lane @ 0..=3) = self.insts[i as usize].op else { return false };
         let Op::Call(f, a) = &self.insts[load as usize].op else { return false };
@@ -245,7 +270,7 @@ impl Module {
             return false;
         }
         let Some((32, row)) = a.get(2).and_then(|&v| self.int_k(v)) else { return false };
-        if !self.table_offsets.iter().any(|&i| u64::from(i) == row * 4 + u64::from(lane)) {
+        if !words.iter().any(|&i| u64::from(i) == row * 4 + u64::from(lane)) {
             return false;
         }
         let Some(&V::Inst(ann)) = a.get(1) else { return false };

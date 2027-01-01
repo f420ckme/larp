@@ -3259,10 +3259,13 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             RESETS.fetch_add(u64::from(reset), Relaxed);
             code = FFX_OK;
             let hdr = ctx.flags & FFX_HDR != 0;
-            if !stabilises(by_rr) {
+            // (Before the stabiliser, which may write into the sharpening's texture.)
+            let sharpening = crate::sharpen::ready(out, hdr, by_rr);
+            let filled = if !stabilises(by_rr) {
                 // Not for ray reconstruction's picture; the stabiliser's
                 // history starts again behind it.
                 crate::stabilise::skipped();
+                false
             } else {
                 crate::stabilise::record(
                     list,
@@ -3278,9 +3281,12 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                         hdr,
                         reset,
                     },
-                );
+                    sharpening.as_ref().and_then(crate::sharpen::Ready::target),
+                )
+            };
+            if let Some(ready) = sharpening {
+                crate::sharpen::record(list, state, out, hdr, ready, filled);
             }
-            crate::sharpen::record(list, state, out, hdr, by_rr);
             // The frame's depth, motion vectors and camera, for the frame
             // generated at its present.
             crate::dlssfg::dispatched(

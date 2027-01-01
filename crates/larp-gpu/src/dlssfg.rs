@@ -106,6 +106,8 @@ use crate::object::This;
 use crate::reflex::Presentation;
 use crate::slfg::{Drained, fence_device_removed, fence_reached};
 
+mod exact;
+
 /// `NVSDK_NGX_Feature_FrameGeneration`.
 const NGX_FEATURE_FRAME_GENERATION: i32 = 11;
 
@@ -2569,12 +2571,14 @@ enum PresentFrom {
 
 /// A late pacer cannot display pictures at deadlines already passed.
 /// Keep the newest one due, but never skip the title's own picture.
-fn take_due(waiting: &mut VecDeque<(Instant, Shown)>, now: Instant) -> Option<(Shown, u64)> {
+fn take_due(waiting: &mut VecDeque<(Instant, Shown)>, now: Instant, meter: &mut ShownMeter) -> Option<(Shown, u64)> {
     let mut skipped = 0;
     while let Some(&(at, shown)) = waiting.front() {
         if at > now { break; }
         waiting.pop_front();
         if shown == Shown::Kept || waiting.front().is_none_or(|&(next, _)| next > now) {
+            // A late wake can skip several deadlines. Measure only the picture we pick up.
+            meter.taken(now.duration_since(at));
             return Some((shown, skipped));
         }
         skipped += 1;
@@ -2654,7 +2658,7 @@ fn four_x_anchor_preserves_the_title_deadline() {
     ]);
     anchor_deadlines(&mut late, start, Duration::from_millis(30));
     assert_eq!(times(&late), [at(24), at(24), at(24)]);
-    assert!(take_due(&mut late, at(24)) == Some((Shown::Kept, 2)));
+    assert!(take_due(&mut late, at(24), &mut ShownMeter::new()) == Some((Shown::Kept, 2)));
     assert!(late.is_empty());
 }
 
@@ -2676,7 +2680,7 @@ fn four_x_wake_past_the_cap_keeps_the_title_deadline() {
     anchor_deadlines(&mut pending, start, took.min(most));
     assert_eq!(pending.back().map(|&(at, _)| at), Some(at(24)));
     // A uniform shift would leave `Kept` due at 31 ms and show `Generated(2)` at 25.
-    assert!(take_due(&mut pending, start + took) == Some((Shown::Kept, 2)));
+    assert!(take_due(&mut pending, start + took, &mut ShownMeter::new()) == Some((Shown::Kept, 2)));
     assert!(pending.is_empty());
 }
 
@@ -2687,15 +2691,18 @@ fn late_pacer_skips_only_superseded_generated_pictures() {
     let at = |ms| t + Duration::from_millis(ms);
     let batch = || VecDeque::from([(at(8), Shown::Generated(1)), (at(16), Shown::Generated(2)), (at(24), Shown::Kept)]);
     let mut q = batch();
-    assert!(take_due(&mut q, at(7)).is_none());
+    let mut meter = ShownMeter::new();
+    assert!(take_due(&mut q, at(7), &mut meter).is_none());
     for (ms, want) in [(8, Shown::Generated(1)), (16, Shown::Generated(2)), (24, Shown::Kept)] {
-        assert!(take_due(&mut q, at(ms)) == Some((want, 0)));
+        assert!(take_due(&mut q, at(ms), &mut meter) == Some((want, 0)));
     }
     let mut q = batch();
-    assert!(take_due(&mut q, at(17)) == Some((Shown::Generated(2), 1)));
-    assert!(take_due(&mut q, at(24)) == Some((Shown::Kept, 0)));
+    assert!(take_due(&mut q, at(17), &mut meter) == Some((Shown::Generated(2), 1)));
+    assert!(take_due(&mut q, at(24), &mut meter) == Some((Shown::Kept, 0)));
     let mut q = batch();
-    assert!(take_due(&mut q, at(40)) == Some((Shown::Kept, 2)));
+    assert!(take_due(&mut q, at(40), &mut meter) == Some((Shown::Kept, 2)));
+    // At 17 ms we took the 16 ms picture, at 40 ms the 24 ms picture.
+    assert_eq!(meter.taken_after, [0, 0, 0, 1_000, 0, 16_000]);
     assert!(q.is_empty());
 }
 
@@ -3986,6 +3993,9 @@ impl Presenting {
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
         self.showing = Some(shown);
+        if shown == Shown::Kept {
+            crate::tickpace::own_picture_next();
+        }
         let display = reflex.as_deref_mut().map(crate::reflex::FrameWork::Finish);
         let ran = self.run(host, CARD_SHOWN, |list, _| {
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
@@ -6716,6 +6726,9 @@ struct ShownMeter {
     capped: u32,
     /// How many first pictures were held back ([`hold_first`]).
     held: u32,
+    /// Microseconds from a waiting picture's time to when [`pacer`] took it
+    /// up to show it: how exactly its wait ends ([`exact`]).
+    taken_after: Vec<u32>,
     /// With the card's time summed (`LARP_CARD_TIMES`): where each picture
     /// put into the window ended on the card's clock, and whether it was a
     /// generated one ([`Presenting::land`]). The steps between them are how
@@ -6740,8 +6753,14 @@ impl ShownMeter {
             made_after: Vec::new(),
             capped: 0,
             held: 0,
+            taken_after: Vec::new(),
             on_card: Vec::new(),
         }
+    }
+
+    /// [`pacer`] took a waiting picture up `after` its time.
+    fn taken(&mut self, after: Duration) {
+        self.taken_after.push(after.as_micros().min(u128::from(u32::MAX)) as u32);
     }
 
     /// Whether the picture shown now is the very next one after the one shown last: only then is
@@ -6840,6 +6859,7 @@ impl ShownMeter {
             self.made_after.clear();
             self.capped = 0;
             self.held = 0;
+            self.taken_after.clear();
             // The last one is the first step's start in the next line.
             let last = self.on_card.last().copied();
             self.on_card.clear();
@@ -6888,10 +6908,20 @@ impl ShownMeter {
             0 => String::new(),
             n => format!("; {n} first generated pictures held back for even steps"),
         };
+        let taken = if self.taken_after.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "; waiting pictures taken up {:.2} ms after their times (median of {}; 95th percentile {:.2})",
+                percentile(&mut self.taken_after, 0.5),
+                self.taken_after.len(),
+                percentile(&mut self.taken_after, 0.95)
+            )
+        };
         Some(format!(
             "frame generation shown: {shown:.1} pictures/s ({g} generated, {k} the title's, {} late and left out); \
              between shown pictures median {median:.1} ms, 95th percentile {p95:.1}, 99th {p99:.1}, longest {longest:.1}; \
-             median into a generated one {gen_median:.1} ms, into the title's {kept_median:.1} ms{made}{held}{card}",
+             median into a generated one {gen_median:.1} ms, into the title's {kept_median:.1} ms{made}{held}{taken}{card}",
             self.skipped
         ))
     }
@@ -6971,6 +7001,31 @@ fn a_held_picture_is_counted_when_it_is_shown() {
     meter.shown(Shown::Generated(0), 0, at(6), true, None);
     assert_eq!(meter.into_generated, [6_000]);
     assert!(meter.summary(Duration::from_secs(5)).unwrap().contains("; 1 first generated pictures held back"));
+}
+
+#[cfg(test)]
+#[test]
+fn the_shown_line_says_how_late_waiting_pictures_were_taken_up() {
+    let mut meter = ShownMeter::new();
+    let mut at = Instant::now();
+    meter.since = at;
+    for i in 0..4 {
+        at += Duration::from_millis(10);
+        meter.shown(if i % 2 == 0 { Shown::Generated(0) } else { Shown::Kept }, 0, at, true, None);
+    }
+    // Nothing waited: nothing is said of it.
+    assert!(!meter.summary(Duration::from_secs(5)).unwrap().contains("taken up"));
+    for us in [120, 80, 2_400, 100, 90] {
+        meter.taken(Duration::from_micros(us));
+    }
+    let line = meter.summary(Duration::from_secs(5)).unwrap();
+    assert!(
+        line.contains("; waiting pictures taken up 0.10 ms after their times (median of 5; 95th percentile 2.40)"),
+        "{line}"
+    );
+    // A new line starts from none.
+    meter.shown(Shown::Kept, 0, at + ShownMeter::EVERY, true, None);
+    assert!(meter.taken_after.is_empty());
 }
 
 #[cfg(test)]
@@ -7224,6 +7279,12 @@ fn pacer() {
     // SAFETY: per-thread auto-reset event for fence completion waits.
     let fence_event = unsafe { CreateEventW(None, false, false, None) }.ok();
     let wake_event = pacer_wake_event();
+    // The timer a waiting picture's time is waited for on, with this thread's rank raised for as long as
+    // it is there; none: on the condvar at the rank the thread has, as before.
+    let mut on_timer = wake_event.and_then(|wake| exact::Exact::new().map(|timer| (timer, wake)));
+    // The timer left the rest of the wait for this time to the condvar: that wait goes on on it, and no
+    // other ([`exact::rest_is_of`]).
+    let mut rest_on_condvar: Option<Instant> = None;
     let mut presenting = held(&PRESENTING);
     let mut pacer_hold = crate::framewaits::present_part(crate::framewaits::PresentPart::PacerLockHold);
     loop {
@@ -7382,12 +7443,36 @@ fn pacer() {
                         at - now
                     };
                     drop(pacer_hold);
-                    let next = WAITING.wait_timeout(presenting, wait).unwrap_or_else(|e| e.into_inner()).0;
+                    // The midframe pacer looks at what it observes every half
+                    // millisecond: that wait stays on the condvar.
+                    let rest_here = exact::rest_is_of(&mut rest_on_condvar, at);
+                    let next = match on_timer.as_ref().filter(|_| !observing && !rest_here) {
+                        Some((timer, wake)) => {
+                            // No lock is held: a present that comes meanwhile signals `wake`
+                            // ([`wake_pacer`]), also when it came before the wait began.
+                            drop(presenting);
+                            match timer.wait(at, *wake) {
+                                exact::Woke::Time | exact::Woke::Asked => {}
+                                // The loop comes back here with the lock held and the time looked at
+                                // again, and waits for what is left as it did without the timer.
+                                exact::Woke::Early => rest_on_condvar = Some(at),
+                                exact::Woke::Failed => {
+                                    tracing::warn!(
+                                        "frame generation: the pacer's timer failed; it waits for a picture's time as before, at the rank it had (said once)"
+                                    );
+                                    // (Its end puts the thread's rank back.)
+                                    on_timer = None;
+                                }
+                            }
+                            held(&PRESENTING)
+                        }
+                        None => WAITING.wait_timeout(presenting, wait).unwrap_or_else(|e| e.into_inner()).0,
+                    };
                     pacer_hold = crate::framewaits::present_part(crate::framewaits::PresentPart::PacerLockHold);
                     next
                 } else {
                     if let Some(p) = presenting.as_mut()
-                        && let Some((shown, skipped)) = take_due(&mut p.waiting, now)
+                        && let Some((shown, skipped)) = take_due(&mut p.waiting, now, &mut p.meter)
                     {
                         if skipped != 0 { DROPPED.fetch_add(skipped, Relaxed); }
                         let _zone = larp_tracy::zone!("frame generation: show a waiting picture");

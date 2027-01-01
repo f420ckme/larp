@@ -1758,9 +1758,9 @@ void main(uint3 group : SV_GroupID) {
                 // Execute the original record without splitting. Its Y word
                 // doubles as the count (one), at a nonzero aligned offset.
                 clamp.list.SetComputeRoot32BitConstant(0, 0, 0);
-                clamp.list.ExecuteIndirect(&signature, 1, &src, 0, Some(&src), 4);
+                clamp.list.ExecuteIndirect(signature, 1, &src, 0, Some(&src), 4);
             } else {
-                execute_split(&clamp, &signature, (&dst, at), (0, 0), plan);
+                execute_split(&clamp, signature, (&dst, at), (0, 0), plan);
             }
         }
         clamp.close();

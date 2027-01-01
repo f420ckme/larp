@@ -36,14 +36,14 @@ const PAD_DEVICES: usize = PADS + 1;
 
 /// Values (microseconds or counts) since the last report.
 #[derive(Default)]
-struct Samples {
+pub(super) struct Samples {
     values: Vec<u32>,
     count: u64,
     worst: u64,
 }
 
 impl Samples {
-    fn add(&mut self, value: u64) {
+    pub(super) fn add(&mut self, value: u64) {
         self.count += 1;
         self.worst = self.worst.max(value);
         if self.values.len() < CAP {
@@ -53,6 +53,10 @@ impl Samples {
 
     fn add_duration(&mut self, d: Duration) {
         self.add(d.as_micros() as u64);
+    }
+
+    pub(super) fn count(&self) -> u64 {
+        self.count
     }
 
     /// Count, median and worst, and empties it.
@@ -71,7 +75,7 @@ impl Samples {
     }
 
     /// "median/worst ms" of microsecond samples, or "-" with none.
-    fn ms(&mut self) -> String {
+    pub(super) fn ms(&mut self) -> String {
         match self.take() {
             (0, ..) => "-".into(),
             (_, median, worst) => format!("{:.1}/{:.1}", median as f64 / 1e3, worst as f64 / 1e3),

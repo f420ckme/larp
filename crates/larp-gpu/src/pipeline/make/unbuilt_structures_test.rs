@@ -63,6 +63,7 @@ fn title_pipeline(traces: Option<&str>, pso: ID3D12PipelineState, root: ID3D12Ro
     let hash = traces.unwrap_or("1111111111111111");
     let shader = Shader::for_test("compute", hash, translated, None);
     let stages = vec![Stage {
+promoted_cbvs: Default::default(),
         shader: shader.clone(),
         user_data: None,
         root_cbvs: Vec::new(),
@@ -87,12 +88,13 @@ fn title_pipeline(traces: Option<&str>, pso: ID3D12PipelineState, root: ID3D12Ro
         slots: 0,
         inputs: Vec::new(),
         rects: false,
-        name: format!("stand-in {hash}"),
+        name: format!("stand-in {hash}").into(),
         state: String::new(),
         samples: 1,
         sample_mask: u32::MAX,
         quad_stage: false,
         card_name: OnceLock::new(),
+        lab_family: OnceLock::new(),
         plain: OnceLock::new(),
     };
     let pending = Pending::new(vec![shader.clone()], None);

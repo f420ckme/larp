@@ -224,6 +224,9 @@ pub(crate) fn mapped(
 pub(crate) struct Behind {
     pub(crate) list: ID3D12CommandList,
     pub(crate) sources: Vec<(usize, bool, bool)>,
+    /// The value on the COPY queue's fence the list must wait for: a buffer
+    /// it writes was last written there (0: none was).
+    pub(crate) after: u64,
 }
 
 /// The list behind submission `number` of `runs` that copies each texture
@@ -250,9 +253,10 @@ pub(crate) fn behind(
     let kept = buffers::written(runs);
     // The readback objects the runs' lists wrote, and the check's compares.
     let buffer_copies = readbacks::copies(host, runs, number);
+    let mut async_list = async_list;
     // Keep mixed and verification batches together on the producer queue.
     if kept.is_empty()
-        && let Some((lane, slot)) = async_list
+        && let Some((lane, slot)) = async_list.as_mut()
         && readbacks::exclusive(&buffer_copies)
         && let Ok(ticket) = crate::direct_stream_ops::ReadbackTicket::record(
             &host.device,
@@ -263,7 +267,7 @@ pub(crate) fn behind(
     {
         // Flight owns the detached last list and through its readback batch both buffers and the Arc<Shadow>.
         readbacks::recorded(last, buffer_copies, crate::frame::current());
-        *slot = Some(Box::new(ticket));
+        **slot = Some(Box::new(ticket));
         return None;
     }
     if kept.is_empty() && buffer_copies.is_empty() {
@@ -298,21 +302,47 @@ pub(crate) fn behind(
         from.extend(back);
     }
     compatible = compatible && to.iter().chain(&from).all(crate::barriers::compute_copy);
+    // The way over the bus is long, and the graphics queue waits for it to
+    // end at the barriers behind the copies. With `LARP_ASYNC_TEXTURE_READBACK`
+    // this list copies the textures inside the card's memory only, and the COPY
+    // queue takes them from there. The submission counts as run once both are
+    // done, as before (`crate::host`: the relay waits for the ticket).
+    let staged = async_list
+        .as_ref()
+        .filter(|_| crate::perf_flags::async_texture_readback())
+        .and_then(|(lane, _)| {
+            let (at, size) = buffers::staged(&kept)?;
+            let buffers_too = readbacks::exclusive(&buffer_copies);
+            let ticket = crate::direct_stream_ops::ReadbackTicket::record_staged(host, lane, number, size, |list, staging| {
+                buffers::record_landing(list, &kept, staging, &at);
+                if buffers_too {
+                    readbacks::record_regions(list, &buffer_copies);
+                }
+            })?;
+            Some((ticket, at, buffers_too))
+        });
     let list = last.record_behind(compatible, |list| {
         // The textures are live (the runs and the work hold them).
         crate::barriers::record_textures(list, &to);
-        buffers::record(list, &kept);
+        let staging = staged.as_ref().and_then(|(ticket, at, _)| Some((ticket.staging()?, at.as_slice())));
+        buffers::record(list, &kept, staging);
         crate::barriers::record_textures(list, &from);
-        readbacks::record(list, &buffer_copies);
+        if !matches!(staged, Some((_, _, true))) {
+            readbacks::record(list, &buffer_copies);
+        }
     });
     let Some(list) = list else {
         buffers::not_recorded(&kept);
         readbacks::not_recorded(&buffer_copies);
         return None;
     };
+    let after = buffers::written_by(&kept, staged.is_some().then_some(number));
+    if let (Some((ticket, ..)), Some((_, slot))) = (staged, async_list) {
+        *slot = Some(Box::new(ticket));
+    }
     readbacks::recorded(last, buffer_copies, frame);
     textures_recorded(last, kept, frame);
-    Some(Behind { list, sources: scope })
+    Some(Behind { list, sources: scope, after })
 }
 
 fn textures_recorded(last: &HostList, mut kept: Vec<Back>, frame: u64) {

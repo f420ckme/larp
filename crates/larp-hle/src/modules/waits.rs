@@ -325,26 +325,30 @@ fn wait_ex_with_spin(
 
 /// The title's WaitForSingleObject, with the optional poll-before-block path.
 extern "system" fn WaitForSingleObject(handle: HANDLE, timeout_ms: u32) -> u32 {
-    wait_with_spin(timeout_ms, wait_spin_us(), |timeout| unsafe {
-        host_wait_for_single_object(handle, timeout)
+    crate::reflex::title_wait(handle as usize, || {
+        wait_with_spin(timeout_ms, wait_spin_us(), |timeout| unsafe {
+            host_wait_for_single_object(handle, timeout)
+        })
     })
 }
 
 /// The title's WaitForSingleObjectEx; alertable waits are never polled.
 extern "system" fn WaitForSingleObjectEx(handle: HANDLE, timeout_ms: u32, alertable: i32) -> u32 {
-    wait_ex_with_spin(
-        timeout_ms,
-        wait_spin_us(),
-        alertable,
-        |timeout, alertable| unsafe { host_wait_for_single_object_ex(handle, timeout, alertable) },
-    )
+    crate::reflex::title_wait(handle as usize, || {
+        wait_ex_with_spin(
+            timeout_ms,
+            wait_spin_us(),
+            alertable,
+            |timeout, alertable| unsafe { host_wait_for_single_object_ex(handle, timeout, alertable) },
+        )
+    })
 }
 
 pub(crate) fn module() -> HleModule {
     let mut exports = vec![hle_export!(Sleep)];
     // Do not install wait hooks at all unless explicitly enabled. The default
     // path therefore adds no per-wait branch or atomic read.
-    if wait_spin_us() != 0 {
+    if wait_spin_us() != 0 || crate::reflex::watches_waits() {
         exports.push(hle_export!(WaitForSingleObject));
         exports.push(hle_export!(WaitForSingleObjectEx));
     }

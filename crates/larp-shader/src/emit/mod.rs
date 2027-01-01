@@ -119,6 +119,10 @@ mod f16_tests;
 /// also run on a 64-lane GPU (Windows).
 #[cfg(test)]
 mod partial_wave_tests;
+/// A register that holds a number on one way and a lane mask on another, compared whole: translated,
+/// and run on the host GPU.
+#[cfg(all(test, windows))]
+mod number_mask_tests;
 /// Immediate sampler words decoded from synthetic samplers.
 #[cfg(test)]
 mod sampler_tests;
@@ -199,7 +203,7 @@ pub use rect::rect_list_gs;
 pub use lower::{PromoteSrvs, promote_srvs};
 pub use lower::{host_float_bits_of, host_float_experimental};
 pub use shader::{
-    BYTES_IN_HEAP, BYTES_PLACE, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, PROMOTED_SIZE_MOST, PROMOTED_SRV_BASE, PROMOTED_SRV_MOST, promoted_size, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
+    BYTES_IN_HEAP, BYTES_PLACE, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, PROMOTED_SIZE_MOST, PROMOTED_SRV_BASE, PROMOTED_SRV_MOST, PROMOTED_CBV_BASE, PROMOTED_CBV_MOST, WIDE_VIEW_STEP, promoted_size, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_PROMOTED_SHIFTS, USER_PROMOTED_SIZE, USER_QUAD_MASK, USER_TABLE_WORD, USER_ZERO,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_single_return, set_view_heap_limit, set_view_title_limit, single_return, view_heap_limit, view_title_limit,
 };
@@ -376,6 +380,125 @@ thread_local! {
 pub fn join_edges() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| windows_switch("LARP_JOIN_EDGES"))
+}
+
+/// `LARP_LEGACY_MUL_ADD_ZERO`: a legacy product (`v_mul_legacy_f32`, `v_mac_legacy_f32`,
+/// `v_mad_legacy_f32`) whose factors are not proven safe is emitted as `a * b + 0.0` instead
+/// of `select(a == 0 || b == 0, +0.0, a * b)`. The two agree on every finite product, a zero
+/// one included: `-0.0 + +0.0` is `+0.0` in round-to-nearest, as the legacy product's zero is.
+/// They differ only where one factor is zero and the other infinite or NaN: there the sum is
+/// NaN, where the console's product is `+0.0` (and a `v_mac`/`v_mad_legacy_f32` then gives
+/// NaN where the console gives its addend). One extra add replaces up to two compares, an
+/// `or` and a select. Both operations carry no fast-math flag, and `NoContraction` keeps the
+/// `+ 0.0` as a separate add so the zero sign is preserved; vkd3d-proton dxil-spirv
+/// decorates both operations `NoContraction`.
+/// Off unless an on word (`1`). Made the default if reports on native
+/// Windows NVIDIA and AMD confirm the `+0.0` of a zero product and a release shows no NaN
+/// artefact; removed if that deviation turns out visible. Part of the translation: the shader cache
+/// keys on it ([`crate::SWITCHES`], and its value as this host takes it).
+pub fn legacy_mul_add_zero() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LEGACY_MUL_ADD_ZERO.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let name = "LARP_LEGACY_MUL_ADD_ZERO";
+        larp_core::switch::asked_in(name, std::env::var_os(name).as_deref()).unwrap_or(false)
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_LEGACY_MUL_ADD_ZERO: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// For tests on this thread: [`legacy_mul_add_zero`] as `on` says (`None`: as the
+/// environment says). Returns the previous override.
+#[cfg(test)]
+pub(crate) fn set_test_legacy_mul_add_zero(on: Option<bool>) -> Option<bool> {
+    TEST_LEGACY_MUL_ADD_ZERO.replace(on)
+}
+
+/// `LARP_TABLE_CBVS`: the constants a program reads through a constant view at a fixed place of a
+/// descriptor table come from a root constant buffer view the host binds at the view's address, not
+/// from raw loads through the table's list. NVIDIA's cards read a constant buffer's fixed rows as
+/// operands of the instructions that use them; a raw load of four dwords is four memory accesses
+/// there. 48 rows a pixel at 1280x720 on an RTX 2060: 0.895 ms by raw loads, 0.072 ms from root
+/// constant buffer views. Off unless an on word (`1`). Part of the translation: the shader cache keys on it
+/// ([`crate::SWITCHES`]).
+pub fn table_cbvs() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let name = "LARP_TABLE_CBVS";
+        larp_core::switch::asked_in(name, std::env::var_os(name).as_deref()).unwrap_or(false)
+    })
+}
+
+/// `LARP_WIDE_VIEWS`: loads of several dwords through a table's raw buffer view go through the view's
+/// twin of 16-byte elements (`bitcode::opt` `wide_views`), which the host makes beside every such view
+/// ([`WIDE_VIEW_STEP`]). Off unless an on word (`1`). Part of the translation: the shader cache keys on
+/// it ([`crate::SWITCHES`]).
+pub fn wide_views() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let name = "LARP_WIDE_VIEWS";
+        larp_core::switch::asked_in(name, std::env::var_os(name).as_deref()).unwrap_or(false)
+    })
+}
+
+/// `LARP_PACKED_SHIFTS`: the bytes a table's raw buffer view begins early by come from bits 28 and 29 of
+/// its list word, where the host packs them, not from the host's table of shifts by slot
+/// ([`SLOT_SHIFTS`]). NVIDIA's compiler takes whatever comes from a buffer for different in every lane:
+/// with a shift from that table in it, the address of a dword all lanes read alike is worked out and
+/// loaded lane by lane. 64 rows of four dwords a pixel at 1280x720 on an RTX 2060: 0.89 ms so, 0.07 ms
+/// with the shift from the word (and the word from constants, [`list_cbv`]). Off unless an on word
+/// (`1`). Part of the translation: the shader cache keys on it ([`crate::SWITCHES`]).
+pub fn packed_shifts() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let name = "LARP_PACKED_SHIFTS";
+        larp_core::switch::asked_in(name, std::env::var_os(name).as_deref()).unwrap_or(false)
+    })
+}
+
+/// `LARP_LIST_CBV`: a stage reads its tables' lists as rows of a constant buffer (`b<SLOT_TABLES>`),
+/// not from the raw buffer `t<SLOT_TABLES>`, where the place read is the same for every lane
+/// (`bitcode::opt` `list_rows`): what is addressed by a dword from a constant buffer is known to be
+/// alike in all lanes, what is addressed by one from a raw buffer is not ([`packed_shifts`]). The host
+/// keeps the lists of a bind in one window of [`LIST_WINDOW`] bytes, each list on a row, and shows the
+/// window both ways. Off unless an on word (`1`). Part of the translation: the shader cache keys on it
+/// ([`crate::SWITCHES`]).
+pub fn list_cbv() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let name = "LARP_LIST_CBV";
+        larp_core::switch::asked_in(name, std::env::var_os(name).as_deref()).unwrap_or(false)
+    })
+}
+
+/// The bytes a constant buffer view shows at most, and so what the lists of one bind lie in with
+/// [`list_cbv`].
+pub const LIST_WINDOW: u64 = 65536;
+
+/// The loads [`wide_views`] changed since the start, and their memory accesses before and after.
+pub static WIDE_LOADS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+pub(crate) fn note_wide_loads(loads: u32, before: u32, after: u32) {
+    for (total, n) in WIDE_LOADS.iter().zip([loads, before, after]) {
+        total.fetch_add(u64::from(n), std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// `LARP_LOAD_ALIGN`: raw loads say the alignment proven of their byte offset
+/// (`bitcode::opt` `raise_load_align`). The values read are the same. Off unless an on word
+/// (`1`). Part of the translation: the shader cache keys on it ([`crate::SWITCHES`]).
+pub fn load_align() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let name = "LARP_LOAD_ALIGN";
+        larp_core::switch::asked_in(name, std::env::var_os(name).as_deref()).unwrap_or(false)
+    })
 }
 
 /// The clean-up passes that run over a translated program before it is

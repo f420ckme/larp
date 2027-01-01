@@ -228,6 +228,10 @@ fn prune_manifests(dir: &Path, own: &Path, max_kept: usize) {
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging, shader dumps, stall and crash diagnostics, and this switch itself.
 const RUNTIME_ONLY: &[&str] = &[
+    // Who plays (`larp_hle::profiles`): the shader cache is everybody's.
+    "LARP_PLAYER",
+    "LARP_PLAYER_NAME",
+    "LARP_PROFILE_PICKER",
     "LARP_CONSTANTS_ANY_ROW",
     "LARP_DIRTY_UPLOAD",
     "LARP_FAST_BIND_DIRTY",
@@ -239,8 +243,14 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_ENTRY_TYPE_GUARD",
     "LARP_DSTORAGE_CACHE_ZLIB",
     "LARP_LAZY_BARRIERS",
+    // Whether a vehicle's list of detail points stays as short as its reader
+    // has room for (`larp_loader::detail_points`).
+    "LARP_DETAIL_POINTS_GUARD",
     // Whether a script's read through a null address ends the title (`larp_loader::empty_reads`).
     "LARP_EMPTY_READS",
+    // The guards of what the title makes or takes down while it is in use
+    // (`larp_loader::torn_down`).
+    "LARP_TORN_DOWN_GUARDS",
     "LARP_PRELOAD",
     "LARP_AB",
     // Lifetime policy for already captured RR hit tiles; no PSO input.
@@ -252,6 +262,13 @@ const RUNTIME_ONLY: &[&str] = &[
     // pipelines reads as runtime-only where the others are listed.
     "LARP_PRELOAD_CARD_TENTHS",
     "LARP_KEEP_COMPUTE",
+    // Only which pipelines are made ahead of their first use.
+    "LARP_USED_PIPELINES_ONLY",
+    // Only where the tables lie that shaders read by view heap slot.
+    "LARP_TABLES_ON_CARD",
+    // Only what is measured, and where it is written.
+    "LARP_CARD_STEPS",
+    "LARP_CARD_TRAIL",
     "LARP_QUAD_PREWARM",
     "LARP_QUAD_VARIANT_WAIT",
     "LARP_PIPELINE_WAIT_MS",
@@ -326,6 +343,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_UPLOAD_OFF_LOCK",
     "LARP_COPY_ENHANCED_BARRIER",
     "LARP_ASYNC_READBACK_COPY",
+    // Which queue carries textures the title's CPU reads over the bus (`copyback`).
+    "LARP_ASYNC_TEXTURE_READBACK",
     // Opt-in scoped RT/prelude/budget barriers (`barriers`, `rt`, `host`, `indirect`):
     // runtime synchronization only, never alters shader translation or PSO descriptions.
     "LARP_SCOPED_RT_BARRIERS",
@@ -353,6 +372,13 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_REFLEX_MIN_QUEUE",
     // Whether that sleep pauses while the processor is the limit.
     "LARP_REFLEX_CPU_SLEEP",
+    // What the driver is told of the pacer's presents, and when a game tick
+    // starts (`tickpace`).
+    "LARP_REFLEX_OUT_OF_BAND",
+    "LARP_TICK_PACING",
+    // When the host's pads are polled, and presses kept for the title.
+    "LARP_FRESH_INPUT",
+    "LARP_PAD_TAPS",
     // Where a generated picture is inserted for 2x frame generation (`dlssfg`
     // `midframe_on`): when the GPU work of the next frame is split on the
     // single graphics queue. Present timing only; no pipeline's description
@@ -360,6 +386,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_FG_MIDFRAME",
     // When the first generated picture is shown. Present timing only.
     "LARP_FG_EVEN_STEPS",
+    // How the pacer's thread waits for a picture's time. Present timing only.
+    "LARP_FG_EXACT_WAIT",
     // Reuses present-side textures, not any title pipeline description.
     "LARP_FG_PICTURE_REUSE",
     "LARP_FG_PARKED_MVFG_TRIM",
@@ -436,6 +464,10 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_LAZY_DEPTH_TWIN",
     // Which twin copies a list leaves out (`twinsides`).
     "LARP_TWIN_COPY_SKIP",
+    // How many barriers go around the twin copies of one title call (`host`).
+    "LARP_TWIN_BATCH",
+    // Which texture of the layer's the stabiliser writes (`stabilise`).
+    "LARP_POST_CHAIN",
     "LARP_STALL_S",
     "LARP_STACKS",
     "LARP_STACKS_AT_KILL",
@@ -1803,7 +1835,7 @@ mod tests {
             "LARP_KEEP_WORLD_LOAD", "LARP_PRELOAD_CARD_TENTHS", "LARP_QUAD_PREWARM", "LARP_QUAD_VARIANT_WAIT", "LARP_PIPELINE_BLOBS_MEMORY_MB",
             "LARP_PIPELINE_WAIT_MS", "LARP_PIPELINE_GRACE_MS", "LARP_PIPELINE_HOT_HISTORY", "LARP_PIPELINE_HOLD_PRIORITY", "LARP_RELEASE_SHADER_CODE",
             "LARP_TITLE_COMPILE_LIMIT", "LARP_WORKER_STACK_MB", "LARP_LOG",
-            "LARP_LOG_FILE", "LARP_CARD_TIMES", "LARP_INPUT_SCRIPT", "LARP_WARM_MANIFEST", "LARP_DSP_REVERB",
+            "LARP_USED_PIPELINES_ONLY", "LARP_LOG_FILE", "LARP_CARD_TIMES", "LARP_INPUT_SCRIPT", "LARP_WARM_MANIFEST", "LARP_DSP_REVERB",
             "LARP_SUBRENDER_WORKERS", "LARP_DSTORAGE_WORKERS", "LARP_DSTORAGE_BARRIER_PRIO", "LARP_DSTORAGE_RESOURCE_RETRY", "larp_log", "PATH", "LARPX",
             "LARP_SHADER_REPLACE", "LARP_SHADER_SAVE", "VKD3D_CONFIG", "LARP_PRELOADX", "Larp_Pipeline_Blobs",
         ];
@@ -1849,6 +1881,7 @@ mod tests {
             ("LARP_MVFG_HISTORY_MEMBER_REUSE", "0"),
             ("LARP_MVFG_HISTORY_MEMBER_REUSE", "1"),
             ("LARP_FG_EVEN_STEPS", "0"),
+            ("LARP_FG_EXACT_WAIT", "0"),
             ("LARP_FG_PICTURE_REUSE", "1"),
             ("LARP_FG_PICTURE_REUSE", "0"),
             ("LARP_FG_HUDLESS_LAZY", "1"),
@@ -2118,6 +2151,8 @@ mod tests {
             ("LARP_REFLEX_MIN_QUEUE", "1"),
             ("LARP_REFLEX_CPU_SLEEP", "auto"),
             ("LARP_REFLEX_CPU_SLEEP", "off"),
+            ("LARP_REFLEX_OUT_OF_BAND", "1"),
+            ("LARP_TICK_PACING", "1"),
         ] {
             let set = with(Some((key, value)));
             assert_eq!(set, unset, "{key}={value} changed the identity");
@@ -2448,6 +2483,7 @@ mod tests {
         assert!(!affects_blobs(OsStr::new("LARP_ENTRY_TYPE_GUARD")));
         assert!(!affects_blobs(OsStr::new("LARP_ASYNC_SAVE_COMMITS")));
         assert!(!affects_blobs(OsStr::new("LARP_EMPTY_READS")));
+        assert!(!affects_blobs(OsStr::new("LARP_TORN_DOWN_GUARDS")));
         assert!(RUNTIME_ONLY.contains(&"LARP_DEFER_LISTS"));
         assert!(RUNTIME_ONLY.contains(&"LARP_AB"));
         assert!(RUNTIME_ONLY.contains(&"LARP_SCOPED_RT_BARRIERS"));
@@ -2463,6 +2499,7 @@ mod tests {
         }
         assert!(RUNTIME_ONLY.contains(&"LARP_LAZY_BARRIERS"));
         assert!(!affects_blobs(OsStr::new("LARP_LAZY_BARRIERS")));
+        assert!(!affects_blobs(OsStr::new("LARP_DETAIL_POINTS_GUARD")));
         assert!(RUNTIME_ONLY.contains(&"LARP_NARROW_FED_BARRIERS"));
         assert!(!affects_blobs(OsStr::new("LARP_NARROW_FED_BARRIERS")));
         assert!(RUNTIME_ONLY.contains(&"LARP_COALESCE_COPY_SUBMIT"));

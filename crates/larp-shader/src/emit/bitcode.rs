@@ -325,6 +325,10 @@ enum MdDef {
 pub(crate) struct Module {
     /// Dense or original b0 dwords carrying host table offsets for D2.
     pub(super) table_offsets: Vec<u32>,
+    /// The b0 dwords that are words of the tables' lists (`shader::USER_TABLE_WORD`), and the one the
+    /// host sets to 0 (`shader::USER_ZERO`).
+    pub(super) table_words: Vec<u32>,
+    pub(super) user_zero: Option<u32>,
     /// Only explicitly opted-in translations may relax arithmetic and comparisons.
     /// Device probes and other generated shaders always start strict.
     pub(super) allow_fast_math: bool,
@@ -2956,7 +2960,7 @@ impl Module {
     /// Returns `true` iff the module was transformed; otherwise leaves `self` untouched.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn fold_mesh_wave32(&mut self, passes: u32, i32t: Ty) -> bool {
-        self.fold_mesh_wave32_with(passes, i32t, false)
+        self.fold_mesh_wave32_with(passes, i32t, false, false)
     }
 
     /// [`Self::fold_mesh_wave32`]; with `dynamic_counts` (`LARP_MESH_FOLD`), also:
@@ -2969,10 +2973,20 @@ impl Module {
     ///   depends on the thread (every pass reads the same value, so a lane of another pass
     ///   reads it alike), or no branch on the thread lets the lanes of a pass return apart.
     ///
+    /// With `repeat_head` too (`LARP_MESH_FOLD=2`), the once-run form takes a program whose
+    /// passes need a phi or a lane read of the thread's values from before the counts: each
+    /// pass runs the blocks before them again.
+    ///
     /// What depends on the thread follows data and control ([`Self::mesh_thread_dependence`]).
     /// Counts that do, or that only the passes could set, are refused: `setMeshOutputCounts`
     /// is called once, before the passes, where it dominates every output write.
-    pub(crate) fn fold_mesh_wave32_with(&mut self, passes: u32, i32t: Ty, dynamic_counts: bool) -> bool {
+    pub(crate) fn fold_mesh_wave32_with(
+        &mut self,
+        passes: u32,
+        i32t: Ty,
+        dynamic_counts: bool,
+        repeat_head: bool,
+    ) -> bool {
         use std::collections::HashSet;
 
         if !(2..=4).contains(&passes) || self.blocks.is_empty() {
@@ -3168,6 +3182,7 @@ impl Module {
                     &split,
                     &effects,
                     &once_only,
+                    repeat_head,
                 );
             }
             // The entry block's values the counts follow from, computed before the passes: none
@@ -3352,7 +3367,9 @@ impl Module {
     /// barrier only where every thread does, and write only group-shared memory, in stores
     /// thread 0 alone makes (the counts' broadcast). Their values that depend on the thread
     /// (`tid_dep`, with the blocks only some threads run, `split`) are computed again at the
-    /// top of each pass, from that pass's thread, for the passes' code.
+    /// top of each pass, from that pass's thread, for the passes' code: one by one, or, with
+    /// `repeat_head` where one of them is a phi or a lane read, by running those blocks again,
+    /// their branches included, without the group-shared stores, the barriers and the counts.
     #[allow(clippy::too_many_arguments)]
     fn fold_mesh_region(
         &mut self,
@@ -3365,6 +3382,7 @@ impl Module {
         split: &[bool],
         effects: &[opt::Effect],
         once_only: &std::collections::HashSet<u32>,
+        repeat_head: bool,
     ) -> bool {
         use std::collections::HashSet;
         let old_n = self.blocks.len();
@@ -3540,22 +3558,75 @@ impl Module {
                 for_each_operand(&self.insts[i as usize].op, |v| seed(v, &mut stack));
             }
         }
+        // A phi or a lane read among them cannot be made again on its own: with `repeat_head`
+        // the passes run the blocks again. They take a value as the once-run code left it where
+        // every pass shares it and every thread came through its block; what else the needed
+        // values and those blocks' branches follow from is made again (`repeated`).
+        let repeat = repeat_head
+            && needed.iter().any(|&i| matches!(self.insts[i as usize].op, Op::Phi(_)) || is_118(self, i));
+        let mut repeated: HashSet<u32> = HashSet::new();
+        if repeat {
+            // The blocks every thread comes through on its way to the counts: `c`'s dominators.
+            let mut on_every_way = vec![false; old_n];
+            let mut x = c;
+            loop {
+                on_every_way[x] = true;
+                if x == 0 || idom[x] == usize::MAX {
+                    break;
+                }
+                x = idom[x];
+            }
+            let mut left: HashSet<u32> = HashSet::new();
+            for b in order.iter().copied().chain([c]).filter(|&b| on_every_way[b]) {
+                let body = &self.blocks[b].body;
+                let ran = if b == c { &body[..head_end] } else { &body[..] };
+                left.extend(self.blocks[b].phis.iter().chain(ran).filter(|&i| !tid_dep.contains(i)));
+            }
+            let mut stack: Vec<u32> = needed.iter().copied().collect();
+            for &b in &order {
+                if let Some(Term::CondBr(V::Inst(cond), _, _)) = self.blocks[b].term {
+                    stack.push(cond);
+                }
+            }
+            while let Some(i) = stack.pop() {
+                if !once_set.contains(&i)
+                    || tid_insts.contains(&i)
+                    || left.contains(&i)
+                    || !repeated.insert(i)
+                {
+                    continue;
+                }
+                // (Group-shared memory read again would be as the once-run code left it, not as
+                // the thread found it.)
+                let op = &self.insts[i as usize].op;
+                if matches!(op, Op::Load(p) if matches!(self.types[self.type_of(*p).0 as usize], TypeDef::Ptr(_, 3)))
+                    || self.class(effects, i) == opt::Effect::Writes
+                {
+                    return false;
+                }
+                for_each_operand(op, |v| {
+                    if let V::Inst(d) = v {
+                        stack.push(d);
+                    }
+                });
+            }
+        }
         for &i in &once {
             let phi = self.blocks.iter().any(|blk| blk.phis.contains(&i));
-            if phi && needed.contains(&i) {
+            if phi && needed.contains(&i) && !repeat {
                 return false;
             }
             match self.class(effects, i) {
                 opt::Effect::Writes if once_only.contains(&i) => {}
                 opt::Effect::Writes => return false,
                 opt::Effect::Lanes if !phi => {
-                    if !is_118(self, i) || needed.contains(&i) {
+                    if !is_118(self, i) || (needed.contains(&i) && !repeat) {
                         return false;
                     }
                 }
                 _ => {}
             }
-            if needed.contains(&i) {
+            if needed.contains(&i) && !repeat {
                 // (Again at the top of each pass, a group-shared load would read the memory as
                 // what runs once left it, not as the thread found it where it read.)
                 if let Op::Load(p) = self.insts[i as usize].op
@@ -3627,7 +3698,58 @@ impl Module {
             let n = self.push(loop_header, ty, op);
             again.insert(i, n);
         }
-        self.terminate(loop_header, Term::Br(tail_block));
+        let mut pass_entry = tail_block;
+        if repeat {
+            // The blocks before the counts, `c`'s head last: in this order each follows its
+            // predecessors, so every value is made before what reads it.
+            let mut copy = vec![usize::MAX; old_n];
+            for b in order.iter().copied().chain([c]) {
+                copy[b] = self.new_block();
+            }
+            for b in order.iter().copied().chain([c]) {
+                // (`c`'s body ends with the counts here: its tail is `tail_block`'s.)
+                let ran: Vec<u32> = self.blocks[b].phis.iter().chain(&self.blocks[b].body).copied().collect();
+                for i in ran.into_iter().filter(|i| repeated.contains(i)) {
+                    let mut op = self.insts[i as usize].op.clone();
+                    map_operands(&mut op, |v| {
+                        if let V::Inst(d) = *v
+                            && let Some(&n) = again.get(&d)
+                        {
+                            *v = n;
+                        }
+                    });
+                    let ty = self.insts[i as usize].ty;
+                    let n = if let Op::Phi(ways) = op {
+                        let ways = ways
+                            .into_iter()
+                            .filter(|&(_, from)| copy[from] != usize::MAX)
+                            .map(|(v, from)| (v, copy[from]))
+                            .collect();
+                        let n = self.phi(copy[b], ty);
+                        self.set_phi(n, ways);
+                        n
+                    } else {
+                        self.push(copy[b], ty, op)
+                    };
+                    again.insert(i, n);
+                }
+                let term = match self.blocks[b].term {
+                    Some(Term::CondBr(cond, t, f)) if b != c => {
+                        let cond = match cond {
+                            V::Inst(d) => again.get(&d).copied().unwrap_or(cond),
+                            _ => cond,
+                        };
+                        Term::CondBr(cond, copy[t], copy[f])
+                    }
+                    Some(Term::Br(t)) if b != c => Term::Br(copy[t]),
+                    // `c`: the pass goes on where the counts were set.
+                    _ => Term::Br(tail_block),
+                };
+                self.terminate(copy[b], term);
+            }
+            pass_entry = copy[0];
+        }
+        self.terminate(loop_header, Term::Br(pass_entry));
 
         let one = self.i32(1);
         let next_iter = self.bin(loop_latch, Bin::Add, iter, one);

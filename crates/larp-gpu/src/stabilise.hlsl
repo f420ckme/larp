@@ -20,6 +20,7 @@ cbuffer Constants : register(b0)
 static const uint HISTORY = 1;  // the history holds the last frame at this output
 static const uint HDR = 2;      // linear HDR output, not clamped to 1
 static const uint STRONG = 4;   // the looser thresholds (STRONG_NOTCH_*, STRONG_FLICKER_BIAS)
+static const uint WHOLE = 8;    // the output holds nothing yet: every pixel is written, unchanged ones too
 
 #define TILE 16
 #define APRON 4                       // the notch's reach (3) and the neighbourhood's (1)
@@ -268,5 +269,9 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID, uint index :
             rgb = min(rgb, 1.0);
         }
         output[p] = float4(rgb, current.Load(int3(p, 0)).a);
+    }
+    else if ((flags & WHOLE) != 0)
+    {
+        output[p] = current.Load(int3(p, 0));
     }
 }

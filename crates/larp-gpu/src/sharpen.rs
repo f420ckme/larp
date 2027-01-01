@@ -486,7 +486,12 @@ impl Pass {
             MipLevels: 1,
             Alignment: 0,
             Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
-            Flags: D3D12_RESOURCE_FLAG_NONE,
+            // (The stabiliser writes it then, see `Ready::target`.)
+            Flags: if crate::perf_flags::post_chain() {
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+            } else {
+                D3D12_RESOURCE_FLAG_NONE
+            },
             ..*desc
         };
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
@@ -559,38 +564,74 @@ fn sharpens(by_rr: bool, rr_running: bool) -> bool {
     !by_rr && !rr_running
 }
 
+/// What a pass needs, taken before the stabiliser runs ([`ready`]): once its
+/// picture lies in our texture instead of the output, nothing may fail.
+pub(crate) struct Ready {
+    pass: &'static Pass,
+    pipeline: &'static ID3D12PipelineState,
+    copy: ID3D12Resource,
+    slot: u32,
+    token: Arc<()>,
+    desc: D3D12_RESOURCE_DESC,
+    strength: f32,
+}
+
+impl Ready {
+    /// Our texture, for the stabiliser to write its picture into instead of
+    /// the output (`LARP_POST_CHAIN`): in the common layout, with the
+    /// output's size and format.
+    pub(crate) fn target(&self) -> Option<&ID3D12Resource> {
+        crate::perf_flags::post_chain().then_some(&self.copy)
+    }
+}
+
+/// Takes what [`record`] needs for the DLSS evaluation that wrote `output`
+/// (as there); `None` where this one is not sharpened.
+pub(crate) fn ready(output: *mut c_void, hdr: bool, by_rr: bool) -> Option<Ready> {
+    if !sharpens(by_rr, crate::rr::running()) {
+        return None;
+    }
+    LAST_DLSS.store(crate::frame::current().max(1), Relaxed);
+    HDR.store(hdr, Relaxed);
+    let strength = strength();
+    if strength <= 0.0 || GIVEN_UP.get().is_some() {
+        return None;
+    }
+    // SAFETY: the host texture of the title's output, alive while the
+    // title's resource is, through this call.
+    let output = unsafe { ID3D12Resource::from_raw_borrowed(&output) }?;
+    let host = crate::host::host()?;
+    let pass = pass(&host.device)?;
+    let Some((slot, token)) = take_views(&pass.ring) else {
+        // DLSS's result is already in the output. Do not copy or change
+        // descriptors when no pair has finished its recording lifetime.
+        #[cfg(feature = "diagnostics")]
+        RING_FULL.fetch_add(1, Relaxed);
+        return None;
+    };
+    let pipeline = pass.pipeline(&host.device, hdr)?;
+    // SAFETY: a live resource.
+    let desc = unsafe { output.GetDesc() };
+    let copy = pass.copy(&host.device, &desc, hdr)?;
+    Some(Ready { pass, pipeline, copy, slot, token, desc, strength })
+}
+
 /// A DLSS evaluation was recorded into `list` (`crate::dlss` `dispatch`),
 /// by Ray Reconstruction if `by_rr`, writing `output` (the host texture of
 /// the title's output) in linear HDR (`hdr`, the context's FFX_HDR) or not:
 /// where a strength is asked and [`sharpens`] says so, the pass is recorded
 /// behind it (module comment), and the title's state is set again by its
 /// next draw or dispatch.
-pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *mut c_void, hdr: bool, by_rr: bool) {
-    if !sharpens(by_rr, crate::rr::running()) {
-        return;
-    }
-    LAST_DLSS.store(crate::frame::current().max(1), Relaxed);
-    HDR.store(hdr, Relaxed);
-    let strength = strength();
-    if strength <= 0.0 || GIVEN_UP.get().is_some() {
-        return;
-    }
+///
+/// `ready` is what [`ready`] took for this evaluation. `filled`: the
+/// stabiliser wrote its picture into our texture ([`Ready::target`]), so the
+/// output is not copied there.
+pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *mut c_void, hdr: bool, ready: Ready, filled: bool) {
     // SAFETY: the host texture of the title's output, alive while the
     // title's resource is, through this call.
     let Some(output) = (unsafe { ID3D12Resource::from_raw_borrowed(&output) }) else { return };
     let Some(host) = crate::host::host() else { return };
-    let Some(pass) = pass(&host.device) else { return };
-    let Some((slot, token)) = take_views(&pass.ring) else {
-        // DLSS's result is already in the output. Do not copy or change
-        // descriptors when no pair has finished its recording lifetime.
-        #[cfg(feature = "diagnostics")]
-        RING_FULL.fetch_add(1, Relaxed);
-        return;
-    };
-    let Some(pipeline) = pass.pipeline(&host.device, hdr) else { return };
-    // SAFETY: a live resource.
-    let desc = unsafe { output.GetDesc() };
-    let Some(copy) = pass.copy(&host.device, &desc, hdr) else { return };
+    let Ready { pass, pipeline, copy, slot, token, desc, strength } = ready;
     let (width, height) = (desc.Width as u32, desc.Height);
     let constants = config(strength, width, height, hdr);
     let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + at) * pass.step) as usize };
@@ -627,9 +668,12 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
         crate::shows::wrote(cpu(0), Some(&copy), "as NIS's view of its copy of the upscaled picture");
         host.device.CreateUnorderedAccessView(output, None::<&ID3D12Resource>, Some(&write), cpu(1));
         crate::shows::wrote(cpu(1), Some(output), "as NIS's view of the upscaled picture");
-        crate::barriers::record_textures(l, &[output_there, copy_there]);
-        l.CopyTextureRegion(&location(&copy), 0, 0, 0, &location(output), None);
-        crate::barriers::record_textures(l, &[output_back, copy_back]);
+        // (The stabiliser left our texture filled and both in their layouts.)
+        if !filled {
+            crate::barriers::record_textures(l, &[output_there, copy_there]);
+            l.CopyTextureRegion(&location(&copy), 0, 0, 0, &location(output), None);
+            crate::barriers::record_textures(l, &[output_back, copy_back]);
+        }
         l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
         l.SetComputeRootSignature(&pass.root);
         l.SetPipelineState(pipeline);

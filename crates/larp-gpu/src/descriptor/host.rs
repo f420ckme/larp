@@ -646,7 +646,7 @@ pub(crate) struct HostHeap {
     step: u32,
     /// Slots mirroring the title's.
     count: u32,
-    /// Dynamic slots from `dynamic_base` on: [`SINGLES`] in view heaps,
+    /// Dynamic slots from `dynamic_base` on: [`singles`] in view heaps,
     /// none in sampler heaps.
     dynamic: u32,
     /// The first dynamic slot: the slot after the null slot that ends the
@@ -953,8 +953,7 @@ const PORTABLE_VIEWS: u32 = 1_000_000;
 
 /// The size of every host view heap on a host that takes more than
 /// [`PORTABLE_VIEWS`] (AMD): the title's heap (a little over 1,000,000
-/// views in the retail game) plus the lists' slots ([`SINGLES`],
-/// [`STAGED`]) fits, and the last slot is the null slot every view index at
+/// views in the retail game) plus the lists' slots ([`LISTED`]) fits, and the last slot is the null slot every view index at
 /// or past it reads.
 const UNCAPPED_VIEWS: u32 = 1 << 21;
 
@@ -1070,8 +1069,10 @@ pub(crate) fn probe_view_limit() {
         let end = title_end(views);
         tracing::debug!(
             title_slots = end,
-            "descriptor tables as lists of view slots: the title's slots end at {end}, a null slot; {SINGLES} single \
-             slots and {STAGED} staged views follow"
+            "descriptor tables as lists of view slots: the title's slots end at {end}, a null slot; {} single \
+             slots and {} staged views follow",
+            singles(),
+            staged()
         );
         larp_shader::emit::set_view_title_limit(end);
     });
@@ -1082,11 +1083,24 @@ pub(crate) fn probe_view_limit() {
 /// UAVs' one-view tables and the runs of title memory's copies
 /// (`crate::memory`). A list holds the slots it took until its submissions
 /// have run, or it is reset or released.
-const SINGLES: u32 = 1 << 17;
+///
+/// With twins (`LARP_WIDE_VIEWS`, `crate::byteviews`) fewer, so that the lists' slots and their twins
+/// take the room of the slots without, and the title's end where they do: with the null slot before
+/// them they and the staged views are as many as a twin lies past its view
+/// (`larp_shader::emit::WIDE_VIEW_STEP`). A busy frame takes some 12,000 of these and 14,000 staged ones.
+fn singles() -> u32 {
+    if larp_shader::emit::wide_views() { larp_shader::emit::WIDE_VIEW_STEP - 1 - staged() } else { 1 << 17 }
+}
 
 /// The slots of the view heap made first that hold the staged views
 /// (`super::stage`), past the single slots.
-const STAGED: u32 = 1 << 18;
+fn staged() -> u32 {
+    if larp_shader::emit::wide_views() { 1 << 17 } else { 1 << 18 }
+}
+
+/// The slots of a view heap past the null slot that ends the title's and before the last one, null too:
+/// the lists' ones, and with `LARP_WIDE_VIEWS` their twins.
+const LISTED: u32 = (1 << 17) + (1 << 18);
 
 /// Where the title's slots end in a host view heap of
 /// `size` slots whose last one is null. The slot there is null too, what
@@ -1094,7 +1108,7 @@ const STAGED: u32 = 1 << 18;
 /// (`larp_shader::emit::set_view_title_limit`); the single slots and
 /// the staged views follow it.
 pub(super) fn title_end(size: u32) -> u32 {
-    size.saturating_sub(2 + SINGLES + STAGED)
+    size.saturating_sub(2 + LISTED)
 }
 
 /// Diagnostics: the highest title slot a device call wrote (plus one; 0:
@@ -1138,7 +1152,7 @@ impl HostHeap {
         };
         // A view heap: a null slot, the single slots and the staged views
         // past the title's.
-        let extra = if sampler { 0 } else { 1 + SINGLES + STAGED };
+        let extra = if sampler { 0 } else { 1 + LISTED };
         // A view heap ends at the null slot shaders clamp view indices to
         // (`probe_view_limit`), whatever the title's own count: the title's
         // slots, then the lists' ones, then null up to and with that slot.
@@ -1236,6 +1250,7 @@ impl HostHeap {
                     // Read by shaders, only written by the CPU: in the card's
                     // memory, as the lists' scratch memory.
                     let made = host.card_mapped_buffer(crate::hostmem::Pool::Bind, bytes);
+                    let mapped = made.is_some();
                     let (buffer, data) = match made {
                         Some(made) => made,
                         None => host.upload_buffer(crate::hostmem::Pool::Bind, bytes)?,
@@ -1246,23 +1261,40 @@ impl HostHeap {
                         buffer.GetGPUVirtualAddress()
                     };
                     crate::host::name(&buffer, || what.to_owned());
-                    Some((buffer, gpu, data as usize))
+                    // The host maps no memory of the card's (no large BAR): shaders read a
+                    // table there that the submissions keep up to date ([`CardTable`]).
+                    let up = (!mapped && tables_on_card())
+                        .then(|| host.uav_buffer(crate::hostmem::Pool::Bind, bytes))
+                        .flatten()
+                        .map(|card| {
+                            crate::host::name(&card, || format!("{what}, in the card's memory"));
+                            CardTable::new(card, buffer.clone(), bytes)
+                        });
+                    Some((buffer, gpu, data as usize, up))
                 })
                 .flatten()
         };
         let strides = table("element strides by view heap slot")
-            .map(|(buffer, gpu, data)| (gpu, std::sync::Arc::new(Strides::new(buffer, data as *mut u32, count))));
+            .map(|(buffer, gpu, data, up)| {
+                let mut strides = Strides::new(buffer, data as *mut u32, count);
+                strides.up = up;
+                (gpu, std::sync::Arc::new(strides))
+            });
         let shifts = table("raw view shifts by view heap slot")
-            .map(|(buffer, gpu, data)| (gpu, std::sync::Arc::new(Shifts::new(buffer, data as *mut u32))));
+            .map(|(buffer, gpu, data, up)| {
+                let mut shifts = Shifts::new(buffer, data as *mut u32);
+                shifts.up = up;
+                (gpu, std::sync::Arc::new(shifts))
+            });
         // A view heap: [0, count) the title's, `title_null` null, the single
         // slots, the staged views, null to the end.
         let (dynamic, dynamic_base) = if sampler {
             (0, count)
         } else {
             let end = if null == 0 { count } else { title_end(size) };
-            (SINGLES, end + 1)
+            (singles(), end + 1)
         };
-        let slots_end = if sampler { count } else { dynamic_base + SINGLES + STAGED };
+        let slots_end = if sampler { count } else { dynamic_base + singles() + staged() };
         if !sampler && table_atomics() && slots_end > larp_shader::emit::SLOT_STRIDES_COUNT {
             tracing::warn!(
                 slots_end,
@@ -1317,6 +1349,9 @@ impl HostHeap {
                 .map(|_| std::sync::atomic::AtomicU8::new(0))
                 .collect(),
         };
+        if !sampler {
+            crate::byteviews::use_twins(h.cpu, h.step as usize, dynamic_base - 1, slots_end);
+        }
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
         // used-resource entry names) read a wild address. Every title slot
@@ -1330,9 +1365,9 @@ impl HostHeap {
         if !sampler {
             let shifts = h.shifts.as_ref().map(|s| s.1.clone());
             let strides = h.strides.as_ref().map(|s| s.1.clone());
-            super::stage::use_region(&h.heap, h.cpu, h.step, dynamic_base + SINGLES, STAGED, shifts, strides);
+            super::stage::use_region(&h.heap, h.cpu, h.step, dynamic_base + singles(), staged(), shifts, strides);
             #[cfg(feature = "diagnostics")]
-            crate::shows::heap(h.cpu, h.step, [dynamic_base, dynamic_base + SINGLES, slots_end]);
+            crate::shows::heap(h.cpu, h.step, [dynamic_base, dynamic_base + singles(), slots_end]);
             #[cfg(feature = "diagnostics")]
             crate::loopreport::show(&h, dynamic_base);
         }
@@ -2105,13 +2140,13 @@ impl HostHeap {
     /// The GPU address of the table of element strides by title slot (view
     /// heaps).
     pub(crate) fn strides_gpu(&self) -> Option<u64> {
-        self.strides.as_ref().map(|s| s.0)
+        self.strides.as_ref().map(|s| s.1.up.as_ref().map_or(s.0, |up| up.address()))
     }
 
     /// The GPU address of the table of raw view shifts by host slot (view
     /// heaps; see the field).
     pub(crate) fn shifts_gpu(&self) -> Option<u64> {
-        self.shifts.as_ref().map(|s| s.0)
+        self.shifts.as_ref().map(|s| s.1.up.as_ref().map_or(s.0, |up| up.address()))
     }
 
     /// The table of raw view shifts by host slot (see the field).
@@ -2735,6 +2770,28 @@ impl HostHeap {
             self.keep(index, None);
             return None;
         };
+        self.keep_shown(index, buffer);
+        Some(())
+    }
+
+    /// Makes slot `index` (a dynamic one) a constant buffer view of the
+    /// `len` bytes (a multiple of 256) of `buffer` from byte `offset` (one
+    /// too): the window of a stage's table lists, read as rows
+    /// (`larp_shader::emit::list_cbv`).
+    pub(crate) fn rows_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u32) -> Option<()> {
+        self.set_shift(index, 0);
+        self.set_stride(index, 0);
+        crate::byteviews::no_twin(self.cpu(index));
+        let Some(host) = host() else {
+            self.keep(index, None);
+            return None;
+        };
+        // SAFETY: a live buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() } + offset;
+        let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC { BufferLocation: gpu, SizeInBytes: len };
+        // SAFETY: a slot of our heap; the range lies in the buffer.
+        unsafe { host.device.CreateConstantBufferView(Some(&desc), self.cpu(index)) };
+        crate::shows::wrote(self.cpu(index), Some(buffer), "as a window of table lists");
         self.keep_shown(index, buffer);
         Some(())
     }
@@ -4204,6 +4261,8 @@ pub(crate) struct Strides<B = ID3D12Resource> {
     /// table was kept for other slots), of the whole table with [`table_atomics`], else
     /// empty (every store goes to the mapping).
     held: Box<[std::sync::atomic::AtomicU32]>,
+    /// The table shaders read in its place, in the card's memory.
+    up: Option<std::sync::Arc<CardTable>>,
 }
 // SAFETY: `buffer` owns the mapping for as long as `Strides` lives; a slot's
 // dword is updated atomically in `held` and written volatile to the upload
@@ -4226,7 +4285,7 @@ impl<B> Strides<B> {
     }
 
     fn with_held(buffer: B, card: *mut u32, len: usize) -> Self {
-        Self { buffer, card, held: (0..len).map(|_| std::sync::atomic::AtomicU32::new(0)).collect() }
+        Self { buffer, card, held: (0..len).map(|_| std::sync::atomic::AtomicU32::new(0)).collect(), up: None }
     }
 
     /// Slot `index`'s dword is `val`: stored unless the copy says it holds that.
@@ -4242,6 +4301,9 @@ impl<B> Strides<B> {
         // SAFETY: inside the mapping; shaders read it while we write (a
         // dword, either value is one the slot had).
         unsafe { self.card.add(index as usize).write_volatile(val) };
+        if let Some(up) = &self.up {
+            up.wrote(index);
+        }
     }
 }
 
@@ -4274,6 +4336,8 @@ pub(crate) struct Shifts<B = ID3D12Resource> {
     card: *mut u32,
     /// The shift each dword holds (0, 4, 8 or 12: `raw_window`).
     held: Box<[std::sync::atomic::AtomicU8]>,
+    /// The table shaders read in its place, in the card's memory.
+    up: Option<std::sync::Arc<CardTable>>,
 }
 // SAFETY: `buffer` owns the mapping for as long as `Shifts` lives; a slot's
 // dword has one writer at a time ([`write_shift`]).
@@ -4291,7 +4355,7 @@ impl<B> Shifts<B> {
     /// `SLOT_STRIDES_COUNT` dwords of zero.
     fn new(buffer: B, card: *mut u32) -> Self {
         let held = (0..larp_shader::emit::SLOT_STRIDES_COUNT).map(|_| std::sync::atomic::AtomicU8::new(0)).collect();
-        Self { buffer, card, held }
+        Self { buffer, card, held, up: None }
     }
 }
 
@@ -4311,11 +4375,128 @@ pub(super) fn write_shift<B>(shifts: Option<&Shifts<B>>, index: u32, shift: u32)
     if same {
         return;
     }
+    crate::lab::shift_changes(index, u32::from(held.load(Relaxed)), shift);
     held.store(u8::try_from(shift).unwrap_or(u8::MAX), Release);
     // SAFETY: inside the mapping; shaders read it while we write (a
     // dword, written with the slot's descriptor, which they read at the
     // same time likewise).
     unsafe { shifts.card.add(index as usize).write_volatile(shift) };
+    if let Some(up) = &shifts.up {
+        up.wrote(index);
+    }
+}
+
+/// Whether the tables shaders read by view heap slot (raw view shifts, element strides) lie in the
+/// card's memory where the host maps none of it (no large BAR: every shader's every buffer access read
+/// a dword of them over the bus). `LARP_TABLES_ON_CARD=0` leaves them in the PC's memory.
+fn tables_on_card() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !larp_core::switch::exact_on("LARP_TABLES_ON_CARD", "0");
+        tracing::info!(on, "view heap tables without a GPU upload heap: in the card's memory (LARP_TABLES_ON_CARD)");
+        on
+    })
+}
+
+/// A table of dwords the CPU writes and shaders read, on a host that maps no memory of the card's: the CPU
+/// writes `upload` as before, shaders read `card`, and the blocks written since the last lists sent to a
+/// queue are copied up at the head of the next ([`table_copies`]). A slot's dword is written before any
+/// list that reads it is submitted ([`HostHeap::set_shift`]), so the lists find it there; both queues copy
+/// a block, each ahead of its own lists, and copy the same bytes.
+pub(crate) struct CardTable {
+    card: ID3D12Resource,
+    upload: ID3D12Resource,
+    /// GPU addresses of `card` and `upload`.
+    gpu: [u64; 2],
+    /// Per host queue, a bit for each [`CARD_BLOCK`] bytes written since its last lists.
+    dirty: [Box<[std::sync::atomic::AtomicU64]>; 2],
+}
+// SAFETY: resources of a free-threaded device; the rest is atomics.
+unsafe impl Send for CardTable {}
+// SAFETY: as above.
+unsafe impl Sync for CardTable {}
+
+const CARD_BLOCK: u64 = 256;
+/// Every table made, kept for the run: lists in flight read them after their heap is gone.
+static CARD_TABLES: std::sync::RwLock<Vec<std::sync::Arc<CardTable>>> = std::sync::RwLock::new(Vec::new());
+/// Per host queue: whether a table was written since its last lists.
+static TABLES_WRITTEN: [std::sync::atomic::AtomicBool; 2] = [const { std::sync::atomic::AtomicBool::new(false) }; 2];
+
+impl CardTable {
+    fn new(card: ID3D12Resource, upload: ID3D12Resource, bytes: u64) -> std::sync::Arc<Self> {
+        let blocks = bytes.div_ceil(CARD_BLOCK);
+        // All of it goes up once: memory of a pool may hold old bytes.
+        let words = || {
+            (0..blocks.div_ceil(64))
+                .map(|w| {
+                    let left = blocks - w * 64;
+                    std::sync::atomic::AtomicU64::new(if left >= 64 { u64::MAX } else { (1 << left) - 1 })
+                })
+                .collect()
+        };
+        // SAFETY: live buffers.
+        let gpu = unsafe { [card.GetGPUVirtualAddress(), upload.GetGPUVirtualAddress()] };
+        let table = std::sync::Arc::new(Self { card, upload, gpu, dirty: [words(), words()] });
+        CARD_TABLES.write().unwrap_or_else(|e| e.into_inner()).push(table.clone());
+        for written in &TABLES_WRITTEN {
+            written.store(true, std::sync::atomic::Ordering::Release);
+        }
+        table
+    }
+
+    fn address(&self) -> u64 {
+        self.gpu[usize::from(crate::lab::pc_tables())]
+    }
+
+    /// Dword `index` was stored to `upload`.
+    fn wrote(&self, index: u32) {
+        use std::sync::atomic::Ordering::{AcqRel, Release};
+        let block = u64::from(index) * 4 / CARD_BLOCK;
+        for (dirty, written) in self.dirty.iter().zip(&TABLES_WRITTEN) {
+            // (A locked instruction: the store left the write-combining buffer before it.)
+            if let Some(word) = dirty.get((block / 64) as usize) {
+                word.fetch_or(1 << (block % 64), AcqRel);
+            }
+            written.store(true, Release);
+        }
+    }
+}
+
+/// Whether lists about to go to host queue `queue` need [`table_copies`].
+pub(crate) fn tables_written(queue: usize) -> bool {
+    TABLES_WRITTEN[queue].load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// The copies (`to`, `from`, byte offset in both, bytes) that bring the card's tables up to date for
+/// lists about to go to host queue `queue`. Under the submission lock.
+pub(crate) fn table_copies(queue: usize, mut copy: impl FnMut(&ID3D12Resource, &ID3D12Resource, u64, u64)) {
+    use std::sync::atomic::Ordering::{AcqRel, Relaxed};
+    TABLES_WRITTEN[queue].store(false, std::sync::atomic::Ordering::SeqCst);
+    for table in CARD_TABLES.read().unwrap_or_else(|e| e.into_inner()).iter() {
+        let mut run = 0..0u64;
+        for (w, word) in table.dirty[queue].iter().enumerate() {
+            if word.load(Relaxed) == 0 {
+                continue;
+            }
+            let mut bits = word.swap(0, AcqRel);
+            while bits != 0 {
+                let from = bits.trailing_zeros();
+                let len = (bits >> from).trailing_ones();
+                bits &= !(if len == 64 { u64::MAX } else { ((1 << len) - 1) << from });
+                let start = w as u64 * 64 + u64::from(from);
+                if start != run.end {
+                    if !run.is_empty() {
+                        copy(&table.card, &table.upload, run.start * CARD_BLOCK, (run.end - run.start) * CARD_BLOCK);
+                    }
+                    run.start = start;
+                }
+                run.end = start + u64::from(len);
+            }
+        }
+        if !run.is_empty() {
+            copy(&table.card, &table.upload, run.start * CARD_BLOCK, (run.end - run.start) * CARD_BLOCK);
+        }
+    }
 }
 
 /// The report's line (diagnostics builds).
@@ -4911,9 +5092,32 @@ pub(super) fn fed_bytes(resource: &[u32; 14], desc: &[u32; 16]) -> Result<(u64, 
                 && crate::heapfeed::copy_holding(base, width.max(1)).is_some()
                 && crate::heapfeed::holds(read, bytes) =>
         {
+            if read % 16 != 0 {
+                begins_off(raw, element as u32, read);
+            }
             Ok((read, len))
         }
         _ => Err(NotFed::Outside),
+    }
+}
+
+/// An untyped buffer view of elements of `element` bytes that begins at byte `at`, off 16 bytes: said
+/// where shaders take it to begin on 16 or 8 (`LARP_WIDE_VIEWS`, `Lower::begins_on`).
+fn begins_off(raw: bool, element: u32, at: u64) {
+    let on = if raw { 16 } else { 1u64 << element.trailing_zeros().clamp(2, 4) };
+    if !larp_shader::emit::wide_views() || at.is_multiple_of(on) {
+        return;
+    }
+    static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seen = SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if seen <= 16 || seen.is_power_of_two() {
+        tracing::warn!(
+            seen,
+            raw,
+            element,
+            at = format_args!("{at:#x}"),
+            "wide views: a view shaders take to begin on {on} bytes begins off them, its reads are moved"
+        );
     }
 }
 
@@ -4954,6 +5158,9 @@ fn buffer_srv_on(
         };
     }
     let shift = window.map_or(0, |w| w.2);
+    if shift != 0 {
+        begins_off(title_raw, element, offset + structured.FirstElement * u64::from(element));
+    }
     // A typed view of a typeless format: in its float format, if it has one
     // for shaders (`typeless_as_float`).
     // SAFETY: a buffer view's union member.

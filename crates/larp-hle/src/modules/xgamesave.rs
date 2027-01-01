@@ -41,6 +41,7 @@ use super::xgameruntime::{
 };
 use super::{storage, xuser};
 use crate::runtime;
+use crate::shopsave::live;
 
 pub const PROVIDER: Guid = Guid::new(
     0x704c_3f58,
@@ -105,7 +106,7 @@ pub fn drain_pending_commits() {
     }
 }
 
-struct SaveGuard {
+pub(crate) struct SaveGuard {
     // Drop in field order: finish the transaction before admitting the next turn.
     _disk: MutexGuard<'static, ()>,
     _turn: Option<fifo::Turn<'static>>,
@@ -119,6 +120,10 @@ fn saves_lock() -> SaveGuard {
         _disk: raw_saves_lock(),
         _turn: turn,
     }
+}
+/// No save is read or written while this is held, and every one the title submitted before is on the disk.
+pub(crate) fn hold() -> SaveGuard {
+    saves_lock()
 }
 fn raw_saves_lock() -> MutexGuard<'static, ()> {
     SAVES.lock().unwrap_or_else(|e| e.into_inner())
@@ -945,13 +950,14 @@ impl Provider {
     /// folder itself, where the other configurations' folders are.
     fn open(saves: &Path, config: Option<&str>) -> Result<Provider, HRESULT> {
         let config = config.filter(|c| !c.is_empty()).unwrap_or("default");
+        let _saves = saves_lock();
+        let saves = live(saves);
         let root = saves
             .join(format!("{:016X}", xuser::XUID))
             .join(file_name(config));
         let io = SaveIo::default();
         io.retry(|| std::fs::create_dir_all(&root)).map_err(|_| NO_ACCESS)?;
-        let _saves = saves_lock();
-        conflicts::opened(saves); // apply last-run choices before anything is read
+        conflicts::opened(&saves); // apply last-run choices before anything is read
         if let Err(e) = containers(&io, &root, None) {
             tracing::warn!(root = %root.display(), %e, "game save: some containers could not be scanned during provider open");
         }
@@ -961,7 +967,7 @@ impl Provider {
 
     fn remaining(&self) -> u64 {
         let _saves = saves_lock();
-        remaining(&self.root)
+        remaining(&live(&self.root))
     }
 
     fn container(&self, name: &str) -> Container {
@@ -1021,12 +1027,14 @@ impl<D: AsRef<[u8]>> Update<D> {
     fn submit_locked(&self) -> HRESULT {
         #[cfg(test)]
         let _measure = latency_bench::disk(self);
-        conflicts::touched(&self.dir); // the title's copy is now in memory
+        // Looked up here, under the lock: the save may have been split since the title made this update.
+        let dir = live(&self.dir);
+        conflicts::touched(&dir); // the title's copy is now in memory
         let io = SaveIo::default();
-        let current = match current(&io, &self.dir) {
+        let current = match current(&io, &dir) {
             Ok(v) => v,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return io_error(&self.dir, &e),
+            Err(e) => return io_error(&dir, &e),
         };
         if current.as_ref().is_some_and(|v| v.name != self.name) {
             // Another container's name hashes alike: never mix the two.
@@ -1064,9 +1072,9 @@ impl<D: AsRef<[u8]>> Update<D> {
                 .map(|(_, size)| size)
                 .sum()
         });
-        let root = self.dir.parent().unwrap_or(&self.dir);
+        let root = dir.parent().unwrap_or(&dir);
         let free = storage::disk_free(root).unwrap_or(0);
-        let used = match used_bytes(&io, root, Some((&self.dir, current.as_ref()))) {
+        let used = match used_bytes(&io, root, Some((&dir, current.as_ref()))) {
             Ok(used) => used,
             Err(e) => return io_error(root, &e),
         };
@@ -1076,8 +1084,8 @@ impl<D: AsRef<[u8]>> Update<D> {
         let display = self.display.as_deref();
         let display = display.or(current.as_ref().map(|v| v.display.as_str()));
         let Some(number) = current.as_ref().map_or(Some(1), |v| v.highest.checked_add(1)) else { return NO_ACCESS };
-        if let Err(e) = commit(&io, &self.dir, number, &self.name, display.unwrap_or(""), &blobs) {
-            return io_error(&self.dir, &e);
+        if let Err(e) = commit(&io, &dir, number, &self.name, display.unwrap_or(""), &blobs) {
+            return io_error(&dir, &e);
         }
         // A game save committed: the weather fix counts them (`crate::weather`).
         crate::weather::saved(&self.name);
@@ -1689,7 +1697,7 @@ fn autosave_at_quota_credits_replaced_bytes_only_once() {
 /// Deletes a container: renamed away (one step), then removed.
 fn delete(root: &Path, name: &str) -> HRESULT {
     let _saves = saves_lock();
-    let dir = container_dir(root, name);
+    let dir = container_dir(&live(root), name);
     let io = SaveIo::default();
     match current_named(&io, &dir, name) {
         Ok(Some(_)) => {}
@@ -1710,17 +1718,18 @@ fn delete(root: &Path, name: &str) -> HRESULT {
 /// Reads the named blobs (all of them for `None`) of a container.
 fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8>)>, HRESULT> {
     let _saves = saves_lock();
-    conflicts::touched(&c.dir); // a choice for it now waits for the next start
+    let dir = live(&c.dir);
+    conflicts::touched(&dir); // a choice for it now waits for the next start
     let io = SaveIo::default();
-    let version = current_named(&io, &c.dir, &c.name)
-        .map_err(|e| io_error(&c.dir, &e))?
+    let version = current_named(&io, &dir, &c.name)
+        .map_err(|e| io_error(&dir, &e))?
         .ok_or(BLOB_NOT_FOUND)?;
     let names = names.unwrap_or_else(|| version.blobs.iter().map(|(n, _)| n.clone()).collect());
     names
         .into_iter()
         .map(|name| {
             let i = version.blobs.iter().position(|(b, _)| *b == name).ok_or(BLOB_NOT_FOUND)?;
-            let data = read_blob(&io, &c.dir, &version.blob(i), &name)?;
+            let data = read_blob(&io, &dir, &version.blob(i), &name)?;
             Ok((name, data))
         })
         .collect()
@@ -1993,7 +2002,7 @@ extern "system" fn container_info(
     let dir = container_dir(&p.root, &name);
     report(
         &dir,
-        |io| Ok(container_summary(io, &p.root, &name)?.into_iter().collect()),
+        |io| Ok(container_summary(io, &live(&p.root), &name)?.into_iter().collect()),
         context,
         callback,
     )
@@ -2008,7 +2017,7 @@ extern "system" fn enumerate_containers(
     let (Some(p), Some(callback)) = (get(provider), callback) else {
         return E_INVALIDARG;
     };
-    report(&p.root, |io| containers(io, &p.root, None), context, callback)
+    report(&p.root, |io| containers(io, &live(&p.root), None), context, callback)
 }
 
 /// The container exists once an update to it is submitted.
@@ -2049,7 +2058,7 @@ extern "system" fn enumerate_blobs(
     let prefix = text(prefix).unwrap_or_default();
     let blobs = {
         let _saves = saves_lock();
-        let version = current_named(&SaveIo::default(), &c.dir, &c.name).ok().flatten();
+        let version = current_named(&SaveIo::default(), &live(&c.dir), &c.name).ok().flatten();
         version.map(|v| v.blobs).unwrap_or_default()
     };
     for (name, size) in blobs.into_iter().filter(|(n, _)| n.starts_with(&prefix)) {
@@ -2669,4 +2678,69 @@ fn layout_writes_checked_size() {
     let out = layout(&[("a".to_string(), vec![7; 5])], 0).unwrap();
     assert_eq!(&out[8..12], &5u32.to_le_bytes());
     assert_eq!(reportable_size(u64::from(u32::MAX) + 2), None);
+}
+
+#[cfg(test)]
+pub(crate) mod split_tests {
+    use super::*;
+
+    fn write(update: &mut UpdateHandle, text: &str) {
+        update.change("a".into(), Some(text.as_bytes()));
+    }
+    fn submit(update: &UpdateHandle) -> HRESULT {
+        match update {
+            UpdateHandle::Plain(u) => u.submit(),
+            UpdateHandle::Shared(u) => u.submit(),
+        }
+    }
+    fn update(c: &Container) -> UpdateHandle {
+        UpdateHandle::new(Update { name: c.name.clone(), dir: c.dir.clone(), display: None, changes: Vec::new() })
+    }
+    /// Every file below `dir` with its bytes.
+    fn files(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(dir).unwrap().map(Result::unwrap) {
+            if entry.path().is_dir() {
+                out.extend(files(&entry.path()));
+            } else {
+                out.push((entry.path(), std::fs::read(entry.path()).unwrap()));
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// The title opens its saves and an update in `from`, `split` sends them to `to`, and everything it does with the
+    /// handles it has goes there: not one byte below `from` changes.
+    pub(crate) fn saves_go_to_the_branch(from: &Path, to: &Path, split: impl FnOnce()) {
+        let provider = Provider::open(from, Some("config")).unwrap();
+        let slot = provider.container("SARC0015");
+        let mut first = update(&slot);
+        write(&mut first, "clean");
+        assert_eq!(submit(&first), S_OK);
+        let mut open = update(&slot);
+        write(&mut open, "bought");
+        let clean = files(from);
+        assert!(clean.iter().any(|(_, bytes)| bytes == b"clean"));
+        // The branch as `shopsave::branch` makes it: a copy of the saves as they stand.
+        for (path, bytes) in &clean {
+            let copy = to.join(path.strip_prefix(from).unwrap());
+            std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+            std::fs::write(copy, bytes).unwrap();
+        }
+        split();
+        assert_eq!(read(&slot, None).unwrap(), [("a".to_owned(), b"clean".to_vec())]);
+        assert_eq!(submit(&open), S_OK);
+        assert_eq!(read(&slot, None).unwrap(), [("a".to_owned(), b"bought".to_vec())]);
+        // A new slot, a new provider and a delete as well.
+        let mut manual = update(&provider.container("SARC0000"));
+        write(&mut manual, "bought too");
+        assert_eq!(submit(&manual), S_OK);
+        let again = Provider::open(from, Some("config")).unwrap();
+        assert!(again.root.starts_with(to));
+        assert_eq!(read(&again.container("SARC0000"), None).unwrap().len(), 1);
+        assert_eq!(delete(&provider.root, "SARC0015"), S_OK);
+        assert_eq!(files(from), clean, "the save without the shop changed");
+        assert!(files(to).iter().any(|(_, bytes)| bytes == b"bought too"));
+    }
 }

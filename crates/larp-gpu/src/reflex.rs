@@ -172,6 +172,9 @@ enum Kind {
     SubmitEnd = 3,
     PresentStart = 4,
     PresentEnd = 5,
+    /// Around a present that is not the title's one of its frame.
+    OutOfBandPresentStart = 11,
+    OutOfBandPresentEnd = 12,
 }
 
 struct Api {
@@ -705,8 +708,19 @@ pub fn tick_begin() {
     apply_mode();
     cpu_limit::tick(API.get().and_then(|api| api.as_ref().ok()));
     // (The token holds the mode until the marker is out.)
-    let Some(token) = Token::tick(&SUBMITTING, driver_sleep) else { return };
+    let mut held = 0;
+    let Some(token) = Token::tick(&SUBMITTING, |frame| {
+        driver_sleep(frame);
+        held = crate::tickpace::hold();
+        crate::overlay::waits::waited(held);
+    }) else {
+        return;
+    };
     mark(token.frame, Kind::SimulationStart);
+    // (Streamline paces for itself, and its frames can take other numbers.)
+    if matches!(API.get(), Some(Ok(api)) if !api.streamline) {
+        crate::tickpace::tick_begins(token.frame, held);
+    }
 }
 
 /// The driver's sleep, unless it is turned off; `frame`: the tick's number,
@@ -740,6 +754,18 @@ fn slept(us: u64) {
     LONGEST_US.fetch_max(us, Relaxed);
 }
 
+/// Whether the title's waits for objects are to be made through [`title_wait`].
+pub fn watches_waits() -> bool {
+    crate::tickpace::watches_waits()
+}
+
+/// A wait of the title's for `object`: a game tick's are looked at
+/// (`tickpace`).
+#[inline]
+pub fn title_wait<R>(object: usize, wait: impl FnOnce() -> R) -> R {
+    crate::tickpace::title_wait(object, wait)
+}
+
 /// The game tick [`tick_begin`] opened has returned.
 pub fn tick_end() {
     apply_mode();
@@ -762,6 +788,8 @@ pub fn frame_built() {
     if std::mem::replace(&mut frames.built, frame) != 0 {
         NOT_BEGUN.fetch_add(1, Relaxed);
     }
+    drop(frames);
+    crate::tickpace::flipped(frame);
 }
 
 /// The render thread posts a frame's token item, with the token the frame's
@@ -788,7 +816,8 @@ pub fn frame_posted(token: u64) {
 /// with its first work ([`submit_started`]).
 pub(crate) fn submit_begin() {
     apply_mode();
-    submitting().begin_submission();
+    let frame = submitting().begin_submission();
+    crate::tickpace::submission_begins(frame);
 }
 
 /// The frame the submit thread is in sends its first work to the card: the
@@ -1091,12 +1120,40 @@ pub(crate) fn before_fence<T, E>(
     register(value)
 }
 
-/// Catch-up and paced pictures have no frame of their own to mark.
+/// The number the last marked present carried.
+static PRESENTED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether pictures the pacer presents are marked as out of band
+/// (`LARP_REFLEX_OUT_OF_BAND`).
+fn out_of_band() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_REFLEX_OUT_OF_BAND"))
+}
+
+/// Catch-up and paced pictures have no frame of their own to mark: they
+/// belong to the frame marked last.
 pub(crate) fn present<R>(frame: Option<&mut Presentation<'_>>, call: impl FnOnce() -> R) -> R {
-    match frame {
-        Some(frame) => frame.present(call),
-        None => call(),
+    let Some(frame) = frame else {
+        let of = if out_of_band() { PRESENTED.load(Relaxed) } else { 0 };
+        return present_out_of_band(of, &mark, call);
+    };
+    let number = frame.frame;
+    let result = frame.present(call);
+    if number != 0 {
+        PRESENTED.store(number, Relaxed);
     }
+    result
+}
+
+/// Brackets a present beside the one frame `of` was marked with; 0: none is.
+fn present_out_of_band<R>(of: u64, marker: &dyn Fn(u64, Kind), call: impl FnOnce() -> R) -> R {
+    if of == 0 {
+        return call();
+    }
+    marker(of, Kind::OutOfBandPresentStart);
+    let result = call();
+    marker(of, Kind::OutOfBandPresentEnd);
+    result
 }
 
 /// The timestamp prefix of NVAPI's FrameReport, in microseconds.
@@ -1280,6 +1337,7 @@ pub(crate) fn line() {
             longest as f64 / 1e3,
         );
     }
+    crate::tickpace::line();
     cpu_limit::line();
     if let Some(stats) = latency_since_line() {
         tracing::info!("  Reflex latency: {stats}");

@@ -68,8 +68,10 @@ mod d2;
 mod count_test;
 mod even_meetings;
 mod guarded_facts;
+pub(crate) mod list_rows;
 mod meetings;
 mod road;
+mod wide_views;
 mod zero_tests;
 
 use super::{
@@ -1271,6 +1273,60 @@ impl Module {
         if passes & SINK != 0 {
             self.sink_to_lca();
         }
+        // Last: the passes above make and widen loads.
+        if crate::emit::load_align() {
+            self.raise_load_align();
+        }
+        if crate::emit::wide_views() {
+            let done = self.wide_view_loads(crate::emit::shader::heap_view_slot(), crate::emit::view_heap_limit());
+            crate::emit::note_wide_loads(done.loads, done.before, done.after);
+            if done.loads != 0 {
+                // (The raw handles nothing reads through any more.)
+                let effects = self.effects();
+                self.drop_dead_insts(&effects);
+                self.drop_unused_functions();
+            }
+        }
+    }
+
+    /// `LARP_LOAD_ALIGN`: a raw load of two dwords or more through a raw view of the view heap says how
+    /// its byte offset is aligned where that is proven (8 or 16). Every load was written with 4, all a
+    /// raw buffer's address promises, and NVIDIA's compiler splits a wide load of 4-byte alignment into
+    /// one load a dword: on an RTX 2060 48 rows of constants a pixel took 0.895 ms so, as long as four
+    /// loads each (0.869 ms), and 0.442 ms with the alignment known. Constants begin on 16 bytes and
+    /// are read in rows, so most of their loads are proven. The view itself begins on 16 bytes
+    /// (`D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT`); a root view need not, and keeps its 4.
+    pub(crate) fn raise_load_align(&mut self) -> usize {
+        let named = |v: V, name: &str| -> Option<&[V]> {
+            let V::Inst(i) = v else { return None };
+            let Op::Call(f, args) = &self.insts[i as usize].op else { return None };
+            (self.funcs[*f as usize].name == name).then_some(&args[..])
+        };
+        let mut raised = Vec::new();
+        for &i in self.blocks.iter().flat_map(|b| &b.body) {
+            let Op::Call(f, a) = &self.insts[i as usize].op else { continue };
+            if !matches!(self.funcs[*f as usize].name.as_str(), "dx.op.rawBufferLoad.i32" | "dx.op.rawBufferLoad.f32")
+                || self.raw_load_mask(a).is_none_or(|mask| mask.count_ones() < 2)
+                || !self.is_undef(a[3])
+            {
+                continue;
+            }
+            let from_heap = named(a[1], "dx.op.annotateHandle")
+                .and_then(|made| named(*made.get(1)?, "dx.op.createHandleFromHeap"))
+                .is_some();
+            let Some((32, now)) = self.int_k(a[5]) else { continue };
+            let proven = self.known_align(a[2], 12);
+            if from_heap && proven >= 8 && u64::from(proven) > now {
+                raised.push((i, proven));
+            }
+        }
+        for &(i, proven) in &raised {
+            let align = self.i32(proven);
+            if let Op::Call(_, a) = &mut self.insts[i as usize].op {
+                a[5] = align;
+            }
+        }
+        raised.len()
     }
 
     /// Only scalar ALU whose result is defined independently of the active lanes.

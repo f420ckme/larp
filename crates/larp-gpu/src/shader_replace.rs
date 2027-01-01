@@ -396,19 +396,68 @@ fn heap_first_lane_allowed(hash: &str, stage: &str, heap_first_lane: bool) -> bo
     !heap_first_lane || stage != "pixel" || !HEAP_FIRST_LANE_FALLBACK_PIXEL.contains(&hash)
 }
 
+/// Replacements left out while tables' constants come from root constant buffer views and wide loads
+/// go through 16-byte elements (`LARP_TABLE_CBVS` and `LARP_WIDE_VIEWS`, both on): their HLSL reads its
+/// constants and rows through the raw views, four memory reads a row on NVIDIA's cards, and their
+/// translation does not any more. On an RTX 2060 at 1280x720 the translation of `PS_Composite` takes
+/// 0.47 ms instead of 1.38 ms, that of `CS_FinalGather_0_1_1_0` 0.48 ms instead of 0.67 ms. None of
+/// [`SHADOW_ATLAS`] may stand here: without one of them all seven are left out, and five of those have
+/// no translation. Nor may one of [`RIGHT_ONLY_REPLACED`].
+const SLOWER_THAN_ROOT_CONSTANTS: [u64; 21] = [
+    0x07fb_4c72_3c42_41ed, // CS_CombineFacingCountWithNearPlaneContribution_neither
+    0x191e_caed_66ee_a3b1, // CS_ShadowRenderTiledCascades
+    0x19ac_d330_dacc_8f32, // PS_VehicleLiveryOffDetailMapsOffDeferred_NoDeform
+    0x1f1f_bd86_759b_3da2, // CS_ProjDecalReduceClassification_Scalarized
+    0x2dc3_64df_5d32_78b8, // CS_FinalGather_0_1_1_0
+    0x34fb_51b8_a031_2e82, // CS_ScreenProbes_TemporalResolve_ReflectiveCaustics
+    0x4f4e_c7b1_6673_362f, // PS_TAA2_SpatialUpscaleWithDithering
+    0x6539_386a_badf_88c7, // PS_PropFoliageDeferredTo_GBuffer
+    0x6802_9c67_dca0_1425, // CS_GenerateDiffusionMask
+    0x7c64_9c42_2f62_08e4, // PS_Composite
+    0x8bbc_bda6_008e_aa37, // CS_Gather_Classified_2
+    0x940c_2635_dc13_12f4, // CS_FinalGather_1_1_1_0
+    0xa1bf_269d_5b19_f025, // CS_SortRayTiles
+    0xb968_8048_2a17_f632, // CS_ProjDecalReduceClassification_Vectorized
+    0xc3f6_5a5e_b6b8_cbb3, // PS_FogVolumeProxy
+    0xc418_3d3c_bee2_8e8e, // CS_ProjDecalResolve_Vectorized
+    0xc7fe_ccae_4e01_e454, // CS_Gather_Classified_0
+    0xd723_97c7_9be4_bd1a, // CS_CombineFacingCountWithNearPlaneContribution_neither_BoundsCheck
+    0xdf11_dcd0_12cd_7382, // CS_TAA2_Resolve
+    0xe535_cfd7_baac_93b8, // CS_TAA2_PrepareFrameStats
+    0xf0c9_1b4d_2578_f5bf, // CS_GenerateMaterialMasks
+];
+
+/// Replacements that are there for the picture, not for speed. The translation of
+/// `CS_TransmissionVolumetrics_GenerateTiles` lists only the tiles at bits 0 and 16 of each mask word:
+/// on an RTX 2060 the water was grey but for a grid of small squares in its right colour. The other
+/// programs of the water's tiles and `CS_FormulaOperation` (animation) stay with it, untested.
+#[cfg(test)]
+const RIGHT_ONLY_REPLACED: [u64; 5] = [
+    0x0aa7_9340_9479_4dbf, // CS_FormulaOperation
+    0x1aa2_47ed_3653_b616, // CS_TransmissionVolumetrics_GenerateTiles
+    0xa101_79ab_7eda_0dc3, // CS_TransmissionVolumetrics_VolumePortalsOnly
+    0xd3c3_3084_7c59_7f3c, // CS_ClassifyTilesOptimised_v2
+    0xecbd_c68c_0c21_db6f, // CS_ClassifyTilesOptimised_BoundsCheck_v2
+];
+
 /// `LARP_REPLACE_EXCLUDE`: the programs that run their translation although the folder has a
 /// replacement, for telling on a tester's card whether a lost device is the replacement's.
 fn excluded() -> &'static [ReplacementHash] {
     static EXCLUDED: OnceLock<Vec<ReplacementHash>> = OnceLock::new();
     EXCLUDED.get_or_init(|| {
         let value = std::env::var("LARP_REPLACE_EXCLUDE").unwrap_or_default();
-        let (hashes, unknown) = read_excluded(&value);
+        let (mut hashes, unknown) = read_excluded(&value);
         if !unknown.is_empty() {
             tracing::warn!(?unknown, "LARP_REPLACE_EXCLUDE: neither `ray-walks` nor a hash of 16 hex digits, ignored");
         }
         if !hashes.is_empty() {
             let programs = hashes.iter().map(|h| format!("{:016x}", h.0)).collect::<Vec<_>>().join(",");
             tracing::info!(programs, "shader replacements left out, their translations are used (LARP_REPLACE_EXCLUDE)");
+        }
+        if larp_shader::emit::table_cbvs() && larp_shader::emit::wide_views() {
+            let count = SLOWER_THAN_ROOT_CONSTANTS.len();
+            tracing::info!(count, "shader replacements left out: slower than their translations with LARP_TABLE_CBVS and LARP_WIDE_VIEWS");
+            hashes.extend(SLOWER_THAN_ROOT_CONSTANTS.map(ReplacementHash));
         }
         hashes
     })
@@ -2227,6 +2276,37 @@ fn the_shadow_atlas_set_is_used_whole_or_not_at_all() {
     assert_eq!(none, (1, false));
 }
 
+/// A flag of a word that is one for the wave is asked of the word whole. The translation the
+/// replacements were made from gave each lane its own bit of a constant (`0x80 >> lane & 1`) where
+/// a register held a number on one way and a lane mask on another, so one lane in 32 had an answer.
+#[cfg(test)]
+#[test]
+fn no_replacement_asks_each_lane_for_its_own_bit_of_a_constant() {
+    // the lane's half of a constant lane set, as the translation writes it: any but every lane
+    let asks = |source: &str| {
+        source.split("(WaveGetLaneIndex() < 32u) ? ").skip(1).any(|rest| {
+            let digits = rest.split(|c: char| !c.is_ascii_digit()).next().unwrap_or_default();
+            digits.parse::<u32>().is_ok_and(|lanes| lanes != u32::MAX)
+        })
+    };
+    assert!(asks("if ((((((WaveGetLaneIndex() < 32u) ? 128u : 0u) >> _580) & 1u) != 0u))"));
+    assert!(!asks("if ((((((WaveGetLaneIndex() < 32u) ? 4294967295u : 0u) >> _580) & 1u) != 0u))"));
+    assert!(!asks("if ((_308 & 128u) != 0u)"));
+    let replace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+    let (mut read, mut found) = (0, Vec::new());
+    for entry in std::fs::read_dir(replace).expect("the replacements' folder") {
+        let path = entry.expect("an entry").path();
+        if path.extension().is_some_and(|e| e == "hlsl" || e == "hlsli") {
+            read += 1;
+            if asks(&std::fs::read_to_string(&path).expect("a source")) {
+                found.push(path);
+            }
+        }
+    }
+    assert!(read > 50, "{read} sources");
+    assert!(found.is_empty(), "{found:?}");
+}
+
 #[cfg(test)]
 #[test]
 fn a_shadow_atlas_member_is_usable_only_with_every_build_a_host_may_take() {
@@ -3179,6 +3259,20 @@ mod host_build_tests {
         assert_eq!(unknown, ["shadows"]);
     }
 
+    /// Leaving out one of the ray-traced local shadows' programs leaves out all seven, and lamps
+    /// lose their shadows: none may be among those left out for speed.
+    #[test]
+    fn replacements_left_out_for_speed_spare_the_shadow_atlas() {
+        let slower = super::SLOWER_THAN_ROOT_CONSTANTS;
+        assert!(slower.is_sorted_by(|a, b| a < b), "in order, each once");
+        for hash in super::SHADOW_ATLAS {
+            assert!(!slower.contains(&ReplacementHash::parse(hash).unwrap().0), "{hash}");
+        }
+        for hash in super::RIGHT_ONLY_REPLACED {
+            assert!(!slower.contains(&hash), "{hash:016x}");
+        }
+    }
+
     /// An excluded program has no replacement, its neighbour in the folder still has.
     #[test]
     fn an_excluded_program_has_no_replacement() {
@@ -3204,6 +3298,45 @@ mod host_build_tests {
         assert!(GUARDED.windows(2).all(|w| w[0] < w[1]));
         assert!(needs_committed_guard("3592426e3e9142d8"), "the #6320 shader");
         assert!(!needs_committed_guard("0123456789abcdef"));
+    }
+
+    /// In five lighting programs every loop over a ray's candidates ends within 65,535 of them,
+    /// whatever the structure holds: a longer one outlasts the time the driver gives a dispatch.
+    #[test]
+    fn every_candidate_loop_of_five_lighting_programs_has_an_end() {
+        for (hash, loops, source) in [
+            ("36f04a4ed0ad1d9b", 4, include_str!("../../../shaders/replace/36f04a4ed0ad1d9b.compute.hlsl")),
+            ("3d121c93c7f9a057", 2, include_str!("../../../shaders/replace/3d121c93c7f9a057.compute.hlsl")),
+            ("a74a0746279f960d", 3, include_str!("../../../shaders/replace/a74a0746279f960d.compute.hlsl")),
+            ("aeb93e0888250bd3", 3, include_str!("../../../shaders/replace/aeb93e0888250bd3.compute.hlsl")),
+            ("b58eb3ca6ee46427", 8, include_str!("../../../shaders/replace/b58eb3ca6ee46427.compute.hlsl")),
+        ] {
+            let lines: Vec<&str> = source.lines().map(str::trim).collect();
+            let steps = lines.iter().enumerate().filter(|(_, l)| !l.starts_with("//") && l.contains(".Proceed()"));
+            let mut found = 0;
+            for (at, step) in steps {
+                found += 1;
+                let query = step.split_once(".Proceed()").unwrap().0.rsplit(' ').next().unwrap();
+                // The loop counts the candidate, tests the count, and on its end stops the query and leaves.
+                let counted = lines[at..]
+                    .iter()
+                    .position(|l| l.split_once(" = ").is_some_and(|(n, sum)| n.ends_with("_count") && sum == format!("{n} + 1u;")))
+                    .map(|i| at + i)
+                    .expect("the loop's count");
+                let count = lines[counted].split_once(" = ").unwrap().0;
+                let ends = [format!("if ({count} > 65534u)"), format!("if (!({count} < 65535u))")];
+                assert!(ends.iter().any(|e| e == lines[counted + 1]), "{hash}, {query}: {}", lines[counted + 1]);
+                let block: Vec<&str> = lines[counted + 2..].iter().copied().take_while(|l| *l != "}").collect();
+                assert!(block.contains(&format!("{query}.Abort();").as_str()), "{hash}, {query}: {block:?}");
+                assert_eq!(block.last(), Some(&"break;"), "{hash}, {query}");
+                // Where the title has a mark for a walk that was stopped, the end leaves it.
+                let mark = count.replace("_count", "_cap");
+                if source.contains(&format!("uint {mark} = 0u;")) {
+                    assert!(block.contains(&format!("{mark} = 4294967295u;").as_str()), "{hash}, {query}: {block:?}");
+                }
+            }
+            assert_eq!(found, loops, "{hash}");
+        }
     }
 
     /// With the guard on, a program that needs it takes its `intel/` build, or none (the

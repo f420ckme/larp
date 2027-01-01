@@ -77,7 +77,9 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::Interface;
 
-use crate::barriers::{ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, ACCESS_UNORDERED_ACCESS, LAYOUT_COMMON, LAYOUT_UNORDERED_ACCESS};
+use crate::barriers::{
+    ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS, LAYOUT_COMMON, LAYOUT_UNORDERED_ACCESS,
+};
 use crate::host::HostList;
 use crate::ring::RingState;
 
@@ -258,6 +260,9 @@ const HISTORY_VALID: u32 = 1;
 const HDR: u32 = 2;
 /// The shader's `flags`: the looser thresholds ([`Mode::Strong`]).
 const STRONG: u32 = 4;
+/// The shader's `flags`: it writes a texture that holds nothing of the
+/// picture yet, so unchanged pixels too.
+const WHOLE: u32 = 8;
 
 /// The shader's constants (`cbuffer Constants`), in its packing.
 #[repr(C)]
@@ -747,7 +752,21 @@ fn parts(mode: Mode, native: bool, vectors: bool) -> Option<Parts> {
 /// reconstruction's, which calls [`skipped`]): where the mode asks for it,
 /// the pass is recorded behind it (module comment), and the title's state
 /// is set again by its next draw or dispatch.
-pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, frame: &Frame) {
+///
+/// With `target` (the sharpening's texture, in the common layout, of the
+/// output's size and format) the pass reads the output itself and writes the
+/// whole picture there, with no copy. Whether it did: if not, the picture is
+/// in the output alone.
+pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, frame: &Frame, target: Option<&ID3D12Resource>) -> bool {
+    let mut filled = false;
+    record_into(list, state, frame, target, &mut filled);
+    filled
+}
+
+fn record_into(
+    list: &HostList, state: &mut crate::draw::State, frame: &Frame,
+    target: Option<&ID3D12Resource>, filled: &mut bool,
+) {
     let mode = mode();
     if mode == Mode::Off || GIVEN_UP.get().is_some() {
         return;
@@ -822,6 +841,13 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, frame: &Fr
     }
     let (grid, mv_to_uv) = motion_mapping(frame.vectors_scale, frame.render, frame.upscale, frame.vectors_at_output);
     let temporal = parts.temporal;
+    // Straight into the sharpening's texture, where there is one of the same kind.
+    let target = target.filter(|t| {
+        // SAFETY: a live resource.
+        let d = unsafe { t.GetDesc() };
+        (d.Width, d.Height, d.Format) == (desc.Width, desc.Height, desc.Format)
+            && d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0
+    });
     let constants = Constants {
         size,
         mv_size: grid,
@@ -830,7 +856,8 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, frame: &Fr
         temporal: if temporal { 1.0 } else { 0.0 },
         flags: (if follows && temporal { HISTORY_VALID } else { 0 })
             | (if frame.hdr { HDR } else { 0 })
-            | (if mode.strong() { STRONG } else { 0 }),
+            | (if mode.strong() { STRONG } else { 0 })
+            | (if target.is_some() { WHOLE } else { 0 }),
     };
     let history_read = read.and_then(|slot| textures.history(slot));
     let history_written = textures.history(write).expect("the selected history surface exists");
@@ -863,14 +890,24 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, frame: &Fr
     #[cfg(feature = "diagnostics")]
     list.note_op(|| "stabiliser (ours): DLSS's output copied, stabilised back into it".to_owned());
     let l = &list.list;
+    // The picture read, and the texture written.
+    let (picture, written) = match target {
+        Some(target) => (output, target),
+        None => (&textures.copy, output),
+    };
+    let [output_read, output_read_back] = crate::barriers::around(output, FIRST, LAYOUT_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE);
+    let (target_there, target_back) = match target.map(|t| crate::barriers::around(t, FIRST, LAYOUT_COMMON, ACCESS_UNORDERED_ACCESS)) {
+        Some([there, back]) => (Some(there), Some(back)),
+        None => (None, None),
+    };
     // SAFETY: an open list; a slot of our ring no list still holds, so its
     // views may be written; the output and the motion vectors, live, and
-    // our textures, which the list holds; our heap, root signature and
-    // pipeline, live as long as the process; constants of the root
-    // signature's count.
+    // our textures, which the list holds (the sharpening's by its own pass);
+    // our heap, root signature and pipeline, live as long as the process;
+    // constants of the root signature's count.
     unsafe {
-        device.CreateShaderResourceView(&textures.copy, Some(&read_view(view_format)), cpu(0));
-        crate::shows::wrote(cpu(0), Some(&textures.copy), "as the stabiliser's view of its copy of the upscaled picture");
+        device.CreateShaderResourceView(picture, Some(&read_view(view_format)), cpu(0));
+        crate::shows::wrote(cpu(0), Some(picture), "as the stabiliser's view of the upscaled picture it reads");
         device.CreateShaderResourceView(history_read, Some(&read_view(HISTORY_FORMAT)), cpu(1));
         crate::shows::wrote(cpu(1), history_read, "as the stabiliser's view of its history");
         match vectors {
@@ -883,20 +920,29 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, frame: &Fr
                 crate::shows::wrote(cpu(2), None, "as the stabiliser's view of no motion vectors");
             }
         }
-        device.CreateUnorderedAccessView(output, None::<&ID3D12Resource>, Some(&write_view(view_format)), cpu(3));
-        crate::shows::wrote(cpu(3), Some(output), "as the stabiliser's view of the upscaled picture");
+        device.CreateUnorderedAccessView(written, None::<&ID3D12Resource>, Some(&write_view(view_format)), cpu(3));
+        crate::shows::wrote(cpu(3), Some(written), "as the stabiliser's view of the picture it writes");
         device.CreateUnorderedAccessView(history_written, None::<&ID3D12Resource>, Some(&write_view(HISTORY_FORMAT)), cpu(4));
         crate::shows::wrote(cpu(4), Some(history_written), "as the stabiliser's view of its next history");
-        crate::barriers::record_global(list, None, &[output_there, copy_there]);
-        l.CopyTextureRegion(&location(&textures.copy), 0, 0, 0, &location(output), None);
-        crate::barriers::record_global(list, Some(&read_ahead), &[output_back, copy_back, history_there]);
+        if let Some(there) = target_there {
+            crate::barriers::record_global(list, Some(&read_ahead), &[output_read, there, history_there]);
+        } else {
+            crate::barriers::record_global(list, None, &[output_there, copy_there]);
+            l.CopyTextureRegion(&location(&textures.copy), 0, 0, 0, &location(output), None);
+            crate::barriers::record_global(list, Some(&read_ahead), &[output_back, copy_back, history_there]);
+        }
         l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
         l.SetComputeRootSignature(&pass.root);
         l.SetPipelineState(pipeline);
         l.SetComputeRoot32BitConstants(0, CONSTANTS, (&raw const constants).cast(), 0);
         l.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + (first * pass.step as usize) as u64 });
         l.Dispatch(size[0].div_ceil(TILE), size[1].div_ceil(TILE), 1);
-        crate::barriers::record_global(list, Some(&read_behind), &[history_back]);
+        if let Some(back) = target_back {
+            crate::barriers::record_global(list, Some(&read_behind), &[history_back, back, output_read_back]);
+            *filled = true;
+        } else {
+            crate::barriers::record_global(list, Some(&read_behind), &[history_back]);
+        }
     }
     // The list holds the slot and our textures until it is reset.
     list.hold(Box::new((token, textures)));
@@ -975,6 +1021,7 @@ mod tests {
         assert!(SHADER.contains("static const uint HISTORY = 1;") && HISTORY_VALID == 1);
         assert!(SHADER.contains("static const uint HDR = 2;") && HDR == 2);
         assert!(SHADER.contains("static const uint STRONG = 4;") && STRONG == 4);
+        assert!(SHADER.contains("static const uint WHOLE = 8;") && WHOLE == 8);
         assert!(SHADER.contains("#define TILE 16") && TILE == 16);
     }
 

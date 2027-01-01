@@ -38,6 +38,18 @@ pub const PROMOTED_SRV_BASE: u8 = 128;
 /// dword [`USER_PROMOTED_SHIFTS`].
 pub const PROMOTED_SRV_MOST: u8 = 16;
 
+/// The first register `b<PROMOTED_CBV_BASE + k>` in [`ROOT_CBV_SPACE`] of a table's constant view bound
+/// as a root constant buffer view (`LARP_TABLE_CBVS`): an entry of
+/// [`super::HostShader::promoted_srvs`] with a register from here on.
+pub const PROMOTED_CBV_BASE: u8 = 160;
+/// The most such views a program binds.
+pub const PROMOTED_CBV_MOST: u8 = 16;
+
+/// With `LARP_WIDE_VIEWS`, how many slots past a raw shader view a table's list names lies the same
+/// bytes' view as elements of 16 bytes: the lists' slots from the null slot that ends the title's
+/// ([`view_title_limit`]) to the last staged view, then their twins in the same order.
+pub const WIDE_VIEW_STEP: u32 = 3 << 16;
+
 /// The root SRV `t<SLOT_STRIDES>` in [`ROOT_CBV_SPACE`] of a shader that
 /// reads buffers through descriptors it picks from the view heap at an
 /// index it computes (SM 6.6 dynamic resources): a raw buffer of
@@ -743,6 +755,28 @@ impl Shader {
         h
     }
 
+    /// The stage's table lists read as rows of the constant buffer `b<SLOT_TABLES>` where the place
+    /// is the same in every lane ([`super::list_cbv`], `bitcode::opt` `list_rows`); whether any is.
+    /// The raw buffer goes if nothing reads it any more.
+    fn lists_as_rows(&mut self) -> bool {
+        let loads = self.m.list_loads();
+        if loads.is_empty() {
+            return false;
+        }
+        let from = self.m.body_len(self.entry);
+        let lists = self.root_cbv_handle(SLOT_TABLES);
+        self.m.entry_to_front(self.entry, from);
+        let params = vec![self.t.i32, self.t.handle, self.t.i32];
+        let ty = self.m.func_ty(self.t.cbuf_ret, params);
+        self.m.ptr(ty);
+        let row = self.m.function("dx.op.cbufferLoadLegacy.i32", ty, Some(Attr::ReadOnly), false);
+        self.m.list_rows(loads, lists, row, self.t.cbuf_ret);
+        if !self.m.has_srv_binding(SLOT_TABLES, ROOT_CBV_SPACE) {
+            self.root_srvs.retain(|r| r.0 != SLOT_TABLES);
+        }
+        true
+    }
+
     /// The handle of the root SRV (a raw buffer) of root parameter `slot`.
     pub fn root_srv_handle(&mut self, slot: u8) -> V {
         if let Some(&(_, h)) = self.root_srvs.iter().find(|r| r.0 == slot) {
@@ -1015,7 +1049,9 @@ impl Shader {
     ///
     /// Taken on Intel and NVIDIA. `LARP_MESH_FOLD` takes it on any host with waves of 32, and
     /// there also takes counts the program computes and thread 0's broadcast of them through
-    /// group-shared memory ([`super::bitcode::Module::fold_mesh_wave32_with`]).
+    /// group-shared memory ([`super::bitcode::Module::fold_mesh_wave32_with`]); at `2`, also
+    /// where the code before the counts places the thread (a group that holds several small
+    /// meshlets) and each pass has to run it again.
     pub(crate) fn try_fold_mesh_wave32(&mut self) -> bool {
         self.try_fold_mesh_wave32_with(super::host_nvidia())
     }
@@ -1049,7 +1085,7 @@ impl Shader {
         }
         let passes = threads / 32;
         // (`LARP_MESH_FOLD` also takes counts the program computes.)
-        if self.m.fold_mesh_wave32_with(passes, self.t.i32, mesh_fold_asked()) {
+        if self.m.fold_mesh_wave32_with(passes, self.t.i32, mesh_fold_asked(), mesh_fold_repeats_head()) {
             self.threads = Some([32, 1, 1]);
             #[cfg(test)]
             MESH_FOLDS.set(MESH_FOLDS.get() + 1);
@@ -1065,12 +1101,17 @@ impl Shader {
     }
 
     fn finish_with_exits(self, exits: Option<(bool, bool)>) -> (Vec<u8>, usize) {
-        self.finish_with_bindings(exits, None)
+        self.finish_with_bindings(exits, None, None)
     }
 
     /// Return the root signature inputs from the same surviving bindings
     /// that populate DXIL resource metadata and PSV0.
-    pub(super) fn finish_with_bindings(mut self, exits: Option<(bool, bool)>, srvs: Option<&mut Vec<u8>>) -> (Vec<u8>, usize) {
+    pub(super) fn finish_with_bindings(
+        mut self,
+        exits: Option<(bool, bool)>,
+        srvs: Option<&mut Vec<u8>>,
+        list_rows: Option<&mut bool>,
+    ) -> (Vec<u8>, usize) {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
         // The clean-up, before anything is declared about the code: a
@@ -1105,6 +1146,12 @@ impl Shader {
             self.flags |= flags::MIN_PRECISION | flags::NATIVE_16BIT;
         } else {
             self.flags &= !(flags::MIN_PRECISION | flags::NATIVE_16BIT);
+        }
+        if let Some(rows) = list_rows
+            && super::list_cbv()
+            && !super::lower::keeps_console_layout()
+        {
+            *rows = self.lists_as_rows();
         }
         if self.mesh.is_none() && self.threads.is_some() && super::w32_barrier_opt() {
             self.m.drop_idle_meetings();
@@ -1155,6 +1202,10 @@ impl Shader {
                 self.root_srvs.retain(|r| r.0 != SLOT_STRIDES);
             }
             srvs.extend(self.root_srvs.iter().map(|r| r.0));
+        }
+        // (The flag is of the resources declared: those the view heap gives by an index do not count.)
+        if self.root_srvs.iter().all(|r| super::sites::is_rtas_slot(r.0)) && self.root_uavs.is_empty() {
+            self.flags &= !flags::RAW_BUFFERS;
         }
         let mut resources = None;
         let mut bindings = Vec::new();
@@ -1848,7 +1899,7 @@ mod tests {
             }
             s.m.terminate(b, Term::Ret);
             let mut roots = Vec::new();
-            s.finish_with_bindings(None, Some(&mut roots));
+            s.finish_with_bindings(None, Some(&mut roots), None);
             assert_eq!(roots.contains(&super::SLOT_STRIDES), live);
         }
     }
@@ -2809,6 +2860,108 @@ mod mesh_fold_tests {
         }
     }
 
+    /// `LARP_MESH_FOLD` read as `2` on this thread until dropped, beside a [`Hosts`] that sets
+    /// the switch.
+    struct RepeatsHead(bool);
+
+    impl RepeatsHead {
+        fn set() -> Self {
+            RepeatsHead(super::TEST_MESH_FOLD_REPEATS.replace(true))
+        }
+    }
+
+    impl Drop for RepeatsHead {
+        fn drop(&mut self) {
+            super::TEST_MESH_FOLD_REPEATS.set(self.0);
+        }
+    }
+
+    /// A group of two small meshlets, as the game's instanced meshlet programs place a thread in
+    /// one: its meshlet's first row is a phi of a branch on the thread (one way in from a value
+    /// every thread shares, in a block only some run), the counts are the first lane's, and
+    /// thread 0 broadcasts them through group-shared memory. Then the rows below the counts are
+    /// written, from the phi.
+    fn placed_in_meshlets() -> Shader {
+        let mut s = mesh_program(128);
+        s.lds_dwords = 2;
+        let lds = s.lds();
+        let b = s.entry;
+        let tid = thread_id(&mut s, b);
+        let group = group_id(&mut s, b);
+        let (low, join, write, meet) = (s.m.new_block(), s.m.new_block(), s.m.new_block(), s.m.new_block());
+        let (zero, k63, k64, k65) = (s.m.i32(0), s.m.i32(63), s.m.i32(64), s.m.i32(65));
+        let first = s.m.cmp(b, pred::IULT, tid, k64);
+        s.m.terminate(b, Term::CondBr(first, low, join));
+        let none = s.m.bin(low, Bin::And, group, zero);
+        s.m.terminate(low, Term::Br(join));
+        let i32t = s.t.i32;
+        let x = s.m.phi(join, i32t);
+        s.m.set_phi(x, vec![(none, low), (k64, b)]);
+        let row = low_row_or(&mut s, join, tid, x);
+        let few = s.m.bin(join, Bin::And, group, k63);
+        let n = s.m.bin(join, Bin::Add, few, k65);
+        let own = s.m.bin(join, Bin::And, x, zero);
+        let n = s.m.bin(join, Bin::Add, n, own);
+        s.flags |= flags::WAVE_OPS;
+        let n = s.op(join, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[n]);
+        let is_writer = s.m.cmp(join, pred::EQ, tid, zero);
+        s.m.terminate(join, Term::CondBr(is_writer, write, meet));
+        let slot = s.m.element(write, lds, zero);
+        s.m.store(write, slot, n);
+        s.m.terminate(write, Term::Br(meet));
+        barrier(&mut s, meet);
+        let slot = s.m.element(meet, lds, zero);
+        let n = s.m.load(meet, slot);
+        set_counts(&mut s, meet, n, n);
+        write_rows_below(&mut s, meet, row, n);
+        s
+    }
+
+    /// `LARP_MESH_FOLD=2` folds a program whose passes need a phi of the thread's values from
+    /// before the counts, which `1` refuses: each pass runs the code before them again and the
+    /// program writes the rows it wrote before.
+    #[test]
+    fn the_switch_at_2_runs_the_code_before_the_counts_again_in_each_pass() {
+        let _nvidia = Hosts::set(true, false, Some(true));
+        let forms: [(&str, fn() -> Shader); 3] = [
+            ("a thread placed in one of two meshlets", placed_in_meshlets),
+            ("a phi of a branch on the thread, a barrier and the counts", || phi_then_barrier(true)),
+            ("a phi of the thread's values before the counts", thread_phi_before_counts),
+        ];
+        for (what, make) in forms {
+            assert!(!make().try_fold_mesh_wave32(), "{what}: no fold at 1");
+            let _two = RepeatsHead::set();
+            folds_alike(make(), what);
+        }
+        let _two = RepeatsHead::set();
+        for (g, n) in GROUPS.iter().zip([65, 128]) {
+            let mut s = placed_in_meshlets();
+            assert!(s.try_fold_mesh_wave32());
+            assert_eq!(rows_of(&s, 32, *g), rows_below(n), "group {g}: every row below the counts");
+        }
+    }
+
+    /// `LARP_MESH_FOLD=2` refuses what `1` refuses for another reason than a phi before the
+    /// counts: counts of the thread, a lane read some lanes of a pass may reach after others
+    /// returned, and group-shared memory the first pass would not leave as the whole group did.
+    #[test]
+    fn the_switch_at_2_still_refuses_what_the_first_pass_cannot_stand_for() {
+        let _nvidia = Hosts::set(true, false, Some(true));
+        let _two = RepeatsHead::set();
+        let forms: [(&str, fn() -> Shader); 7] = [
+            ("counts of tid + 1", thread_counts),
+            ("a lane read of a phi, an early return", || lane_read_of_a_phi_then_an_early_return(true)),
+            ("thread 127's store", || group_shared(Store::Thread127)),
+            ("a slot per thread", || group_shared(Store::SlotPerThread)),
+            ("a barrier only thread 0 reaches", || group_shared(Store::BarrierOfThread0)),
+            ("a load of the thread's own slot before the counts", || group_shared(Store::LoadOfTheThread)),
+            ("thread 0's store after counts set in the entry block", || group_shared(Store::AfterTheCounts)),
+        ];
+        let folded: Vec<&str> =
+            forms.into_iter().filter(|(_, make)| make().try_fold_mesh_wave32()).map(|(what, _)| what).collect();
+        assert!(folded.is_empty(), "folded: {folded:?}");
+    }
+
     /// Runs `s` through `finish` as `emit` does (the fold runs there, after the clean-up
     /// passes), checks that it folded, and gives DXC's verdict on the container: `None` where
     /// no `dxil.dll` loads (`LARP_DXIL` names one; else the newest Windows SDK's is taken).
@@ -2828,13 +2981,15 @@ mod mesh_fold_tests {
     #[test]
     fn the_switch_forms_pass_dxil_validation_needs_dxil_dll() {
         let _nvidia = Hosts::set(true, false, Some(true));
-        let forms: [(&str, fn() -> Shader); 6] = [
+        let _two = RepeatsHead::set();
+        let forms: [(&str, fn() -> Shader); 7] = [
             ("constant counts", || pinned_fixture(1)),
             ("counts in the entry block", computed_counts),
             ("counts after a branch on the group", counts_after_a_group_branch),
             ("a group phi, a barrier and the counts", || phi_then_barrier(false)),
             ("a lane read, an early return", || lane_read_of_a_phi_then_an_early_return(false)),
             ("thread 0's broadcast of the counts", || group_shared(Store::Thread0)),
+            ("a thread placed in one of two meshlets", placed_in_meshlets),
         ];
         let mut validated = 0;
         for (what, make) in forms {
@@ -2868,7 +3023,7 @@ mod promoted_size_tests {
     }
 }
 
-/// Whether `LARP_MESH_FOLD` (`1`/`on`) asks for the wider [`Shader::try_fold_mesh_wave32`], on
+/// Whether `LARP_MESH_FOLD` (`1`/`on`/`2`) asks for the wider [`Shader::try_fold_mesh_wave32`], on
 /// any host with waves of 32. Part of the translation: the shader cache
 /// keys on it ([`crate::SWITCHES`]).
 fn mesh_fold_asked() -> bool {
@@ -2876,11 +3031,28 @@ fn mesh_fold_asked() -> bool {
     if let Some(v) = TEST_MESH_FOLD.with(|c| c.get()) {
         return v;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| larp_core::switch::word("LARP_MESH_FOLD", &["1", "on"]).is_some())
+    mesh_fold_word().is_some()
+}
+
+/// Whether `LARP_MESH_FOLD=2` asks for the passes of a folded mesh shader to run the code before
+/// its counts again where they need more of it than single values
+/// ([`super::bitcode::Module::fold_mesh_wave32_with`]).
+fn mesh_fold_repeats_head() -> bool {
+    #[cfg(test)]
+    if TEST_MESH_FOLD.with(|c| c.get()).is_some() {
+        return TEST_MESH_FOLD_REPEATS.with(|c| c.get());
+    }
+    mesh_fold_word() == Some("2")
+}
+
+fn mesh_fold_word() -> Option<&'static str> {
+    static WORD: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+    *WORD.get_or_init(|| larp_core::switch::word("LARP_MESH_FOLD", &["1", "on", "2"]))
 }
 
 #[cfg(test)]
 thread_local! {
     pub(crate) static TEST_MESH_FOLD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// With `TEST_MESH_FOLD` set: whether it stands for `LARP_MESH_FOLD=2`.
+    static TEST_MESH_FOLD_REPEATS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }

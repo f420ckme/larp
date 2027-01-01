@@ -124,6 +124,25 @@ pub(super) fn touched(dir: &Path) {
         .insert(key(dir));
 }
 
+/// The save was split (`crate::shopsave`, under the saves lock): what is known of its folders is of the new ones,
+/// where `to` sends them.
+pub(crate) fn moved(to: impl Fn(&Path) -> PathBuf) {
+    if let Some(saves) = SAVES.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        *saves = to(saves);
+    }
+    let mut found = FOUND.lock().unwrap_or_else(|e| e.into_inner());
+    for conflict in found.iter_mut() {
+        let dir = to(&conflict.dir);
+        if is_touched(&conflict.dir) {
+            touched(&dir);
+        }
+        conflict.dir = dir;
+    }
+    for (dir, _) in LEFT.lock().unwrap_or_else(|e| e.into_inner()).iter_mut() {
+        *dir = to(dir);
+    }
+}
+
 fn is_touched(dir: &Path) -> bool {
     TOUCHED
         .lock()
